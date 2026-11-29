@@ -95,3 +95,6 @@ logs/
 # Local tool working directories
 trail/
 .trail/
+
+# Local planning-doc backups — regenerable, not committed
+backups/
