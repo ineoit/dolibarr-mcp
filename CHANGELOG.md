@@ -32,7 +32,6 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 - `get_status` connection fallbacks used bare `except:` clauses, which also swallowed interruptions
   (Ctrl-C, task cancellation); they now catch `Exception` only, and the final error keeps its cause.
-- Typo in the documentation and tests ("Percision").
 
 ## [1.4.0] - 2026-11-25
 
