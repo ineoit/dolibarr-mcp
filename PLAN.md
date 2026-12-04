@@ -9,7 +9,6 @@ Dev environment, packaging and CI baseline. Exists so nothing else lands on sand
 - Pre-commit hooks + GitHub Actions workflow (`.pre-commit-config.yaml`,
   `.github/workflows/pre-commit.yml`).
 - Unit test suite under `tests/` with `pytest`, integration tests marked and skipped by default.
-- `graft/` repo context graph and `AGENTS.md`.
 
 Acceptance: `pip install -e .` works; `pytest` green; pre-commit CI green. FR-5, NFR-5.
 
