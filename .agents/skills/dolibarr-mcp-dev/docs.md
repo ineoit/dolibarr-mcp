@@ -1,4 +1,4 @@
-# Docs — specification, plan, TODO, backups, graft
+# Docs — specification, plan, TODO, backups
 
 ## SPECIFICATION.md / PLAN.md / TODO.md
 
@@ -14,8 +14,6 @@
 
 - `docs/` holds user/contributor guides (quickstart, configuration, development, api-reference);
   `docs/README.md` is the index.
-- `graft/` is the repo context graph — run `graft map` for orientation, `graft ask "<question>"` for code
-  context with exact file:line spans. After big code changes, refresh with `graft build`.
 
 ## Commits
 

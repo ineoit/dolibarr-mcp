@@ -11,7 +11,7 @@ Working conventions for this repository. Read the focused guide for the task at 
   configuration.
 - [test.md](test.md) — running tests, coverage, integration tests, pre-commit hooks.
 - [tools.md](tools.md) — adding or modifying an MCP tool (client method → tool registry → dispatch).
-- [docs.md](docs.md) — SPECIFICATION.md / PLAN.md / TODO.md discipline, `backups/`, `docs/`, graft graph.
+- [docs.md](docs.md) — SPECIFICATION.md / PLAN.md / TODO.md discipline, `backups/`, `docs/`.
 
 ## Key facts
 
