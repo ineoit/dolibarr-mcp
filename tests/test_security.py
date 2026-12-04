@@ -19,9 +19,11 @@ def test_write_tool_detection():
     for name in [
         "create_invoice",
         "update_customer",
+        "batch_update_customers",
         "delete_user",
         "add_invoice_line",
         "set_invoice_project",
+        "set_thirdparty_category",
         "validate_invoice",
         "create_invoice_draft",
         "dolibarr_raw_api",
@@ -42,6 +44,16 @@ def test_read_only_hides_all_write_tools():
     names = {t.name for t in srv._all_tools() if srv.is_tool_allowed(t.name, cfg)}
     assert names and all(not srv.is_write_tool(n) for n in names)
     assert "get_invoices" in names
+    assert "batch_update_customers" not in names
+
+
+def test_batch_update_customers_schema_allowlist():
+    # FR-9.5: each batch item is an explicit allowlist; no generic update path.
+    tool = next(t for t in srv._all_tools() if t.name == "batch_update_customers")
+    items_schema = tool.inputSchema["properties"]["items"]["items"]
+    assert items_schema["additionalProperties"] is False
+    assert items_schema["required"] == ["customer_id"]
+    assert "customer_id" in items_schema["properties"]
 
 
 @pytest.mark.asyncio
@@ -53,6 +65,46 @@ async def test_call_tool_rejects_disabled_tool(monkeypatch):
     assert result.isError is True
     payload = json.loads(result.content[0].text)
     assert payload["status"] == 403
+
+
+def test_get_customers_schema_stays_backward_compatible():
+    # FR-9.7: new filters are optional; the required list must not grow.
+    tool = next(t for t in srv._all_tools() if t.name == "get_customers")
+    schema = tool.inputSchema
+    assert schema.get("required", []) == []
+    for param in ("limit", "page", "client"):
+        assert param in schema["properties"]
+    for param in ("idprof2_empty", "sort_by", "sort_order", "fields"):
+        assert param in schema["properties"]
+
+
+def test_update_customer_schema_is_an_explicit_allowlist():
+    # FR-9.3: the writable fields are an explicit allowlist (additionalProperties: false),
+    # so no generic update path can be opened by accident.
+    tool = next(t for t in srv._all_tools() if t.name == "update_customer")
+    schema = tool.inputSchema
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["customer_id"]
+    expected = {
+        "customer_id",
+        "name",
+        "email",
+        "phone",
+        "address",
+        "zip",
+        "town",
+        "status",
+        "idprof1",
+        "idprof2",
+        "idprof3",
+        "idprof4",
+        "idprof5",
+        "idprof6",
+        "client",
+        "note_private",
+        "note_public",
+    }
+    assert set(schema["properties"]) == expected
 
 
 def test_defaults_are_safe():
@@ -80,7 +132,8 @@ class _DummySessionManager:
 
 
 def test_http_requires_bearer_token():
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_http_token="s3cret"))  # nosec B106
+    # Legacy static-token mode (OAuth via SmartAuth is the default mode).
+    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token="s3cret"))  # nosec B106
     with TestClient(app) as client:
         assert client.post("/mcp").status_code == 401
         assert client.post("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
@@ -89,14 +142,14 @@ def test_http_requires_bearer_token():
 
 
 def test_cors_disabled_by_default():
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_http_token="t"))  # nosec B106
+    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token="t"))  # nosec B106
     with TestClient(app) as client:
         r = client.post("/mcp", headers={"Authorization": "Bearer t", "Origin": "https://evil.example"})
         assert "access-control-allow-origin" not in r.headers
 
 
 def test_cors_allowlist():
-    cfg = _cfg(mcp_http_token="t", mcp_cors_origins="https://webui.local")  # nosec B106
+    cfg = _cfg(mcp_auth_mode="token", mcp_http_token="t", mcp_cors_origins="https://webui.local")  # nosec B106
     app = srv._build_http_app(_DummySessionManager(), cfg)
     with TestClient(app) as client:
         pre = client.options(
@@ -115,5 +168,9 @@ def test_cors_allowlist():
 
 @pytest.mark.asyncio
 async def test_refuses_public_bind_without_token():
+    # Token mode without a token on a public bind must be refused.
     with pytest.raises(RuntimeError):
-        await srv._run_http_server(_cfg(mcp_http_host="0.0.0.0", mcp_http_token=""))  # nosec B106
+        await srv._run_http_server(_cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token=""))  # nosec B106
+    # Same when no OAuth issuer can be derived either (placeholder URL).
+    with pytest.raises(RuntimeError):
+        await srv._run_http_server(_cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_host="0.0.0.0"))

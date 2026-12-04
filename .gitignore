@@ -88,3 +88,15 @@ logs/
 *.bak
 *.swp
 *~
+
+# Local-only files — not committed
+/AGENTS.md
+/.agents/
+/PLAN.md
+/SPECIFICATION.md
+/TODO.md
+/.ignore
+/.trail/
+
+# Local planning-doc backups — regenerable, not committed
+backups/
