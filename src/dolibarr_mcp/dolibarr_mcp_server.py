@@ -148,6 +148,20 @@ def _summarize_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summarize_document_contact(contact: dict[str, Any]) -> dict[str, Any]:
+    """Compact view of a contact linked to a proposal, order or invoice."""
+    return {
+        "contact_id": _to_int(contact.get("id")),
+        "role": contact.get("code"),
+        "role_label": contact.get("libelle"),
+        "source": contact.get("source"),
+        "firstname": contact.get("firstname") or None,
+        "lastname": contact.get("lastname") or None,
+        "email": contact.get("email") or None,
+        "socid": _to_int(contact.get("socid")),
+    }
+
+
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 _TEXT_MIME_PREFIXES = ("text/",)
 _TEXT_MIME_TYPES = ("application/xml", "application/json")
@@ -1329,8 +1343,8 @@ def _all_tools():
         Tool(
             name="get_contacts",
             description=(
-                "Get a paginated list of contacts from Dolibarr. "
-                "Use this only if you need a generic list of contacts. "
+                "Get a list of contacts from Dolibarr, optionally only those of one third party (customer_id). "
+                "Use customer_id to find who to link to a proposal, order or invoice. "
                 "Do not treat this as a name search; if you need search-by-name, a dedicated search tool should be used."
             ),
             inputSchema={
@@ -1340,7 +1354,11 @@ def _all_tools():
                         "type": "integer",
                         "description": "Maximum number of contacts to return (default: 100)",
                         "default": 100,
-                    }
+                    },
+                    "customer_id": {
+                        "type": "integer",
+                        "description": "Only the contacts of this third party (Dolibarr socid).",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -1414,6 +1432,67 @@ def _all_tools():
                     }
                 },
                 "required": ["contact_id"],
+                "additionalProperties": False,
+            },
+        ),
+        # Contacts linked to documents
+        Tool(
+            name="get_document_contacts",
+            description=(
+                "List the contacts linked to a proposal, order or invoice, with their role "
+                "(CUSTOMER = follow-up, BILLING, SHIPPING...)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_type": {"type": "string", "enum": ["proposal", "order", "invoice"]},
+                    "document_id": {"type": "integer", "description": "Numeric ID of the proposal, order or invoice."},
+                },
+                "required": ["document_type", "document_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_document_contact",
+            description=(
+                "Link a contact to a proposal, order or invoice in a given role. Find the contact first with "
+                "get_contacts(customer_id=...). Common roles: CUSTOMER (customer follow-up contact), BILLING, "
+                "SHIPPING; the available codes come from Dolibarr's contact type dictionary."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_type": {"type": "string", "enum": ["proposal", "order", "invoice"]},
+                    "document_id": {"type": "integer", "description": "Numeric ID of the proposal, order or invoice."},
+                    "contact_id": {"type": "integer", "description": "Contact ID (or user ID when source is internal)."},
+                    "role": {
+                        "type": "string",
+                        "description": "Contact type code (default: CUSTOMER).",
+                        "default": "CUSTOMER",
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["external", "internal"],
+                        "description": "external = third-party contact (default), internal = Dolibarr user.",
+                        "default": "external",
+                    },
+                },
+                "required": ["document_type", "document_id", "contact_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_document_contact",
+            description="Unlink a contact, in the given role, from a proposal, order or invoice.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_type": {"type": "string", "enum": ["proposal", "order", "invoice"]},
+                    "document_id": {"type": "integer", "description": "Numeric ID of the proposal, order or invoice."},
+                    "contact_id": {"type": "integer", "description": "Contact ID to unlink."},
+                    "role": {"type": "string", "description": "Role to remove (e.g. CUSTOMER, BILLING)."},
+                },
+                "required": ["document_type", "document_id", "contact_id", "role"],
                 "additionalProperties": False,
             },
         ),
@@ -2092,7 +2171,7 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Contact Management
             elif name == "get_contacts":
-                result = await client.get_contacts(limit=arguments.get("limit", 100))
+                result = await client.get_contacts(limit=arguments.get("limit", 100), customer_id=arguments.get("customer_id"))
 
             elif name == "get_contact_by_id":
                 result = await client.get_contact_by_id(arguments["contact_id"])
@@ -2106,6 +2185,27 @@ async def handle_call_tool(name: str, arguments: dict):
 
             elif name == "delete_contact":
                 result = await client.delete_contact(arguments["contact_id"])
+
+            # Contacts linked to documents
+            elif name == "get_document_contacts":
+                contacts = await client.get_document_contacts(arguments["document_type"], arguments["document_id"])
+                result = [_summarize_document_contact(c) for c in contacts]
+
+            elif name == "add_document_contact":
+                result = await client.add_document_contact(
+                    arguments["document_type"],
+                    arguments["document_id"],
+                    arguments["contact_id"],
+                    role=arguments.get("role", "CUSTOMER"),
+                    source=arguments.get("source", "external"),
+                )
+
+            elif name == "delete_document_contact":
+                await client.delete_document_contact(
+                    arguments["document_type"], arguments["document_id"], arguments["contact_id"], arguments["role"]
+                )
+                contacts = await client.get_document_contacts(arguments["document_type"], arguments["document_id"])
+                result = [_summarize_document_contact(c) for c in contacts]
 
             # Project Management
             elif name == "get_projects":
