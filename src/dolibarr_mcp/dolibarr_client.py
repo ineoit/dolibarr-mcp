@@ -310,7 +310,7 @@ class DolibarrClient:
                                 endpoint=endpoint,
                                 missing_fields=missing,
                                 invalid_fields=invalid,
-                                message="Validation failed",
+                                message=self._upstream_message(response_data) or "Validation failed",
                             )
                             raise DolibarrValidationError(
                                 message=error_data["message"],
@@ -1053,13 +1053,69 @@ class DolibarrClient:
         return await self.request("POST", f"proposals/{proposal_id}/validate", data={"notrigger": not_trigger})
 
     # ============================================================================
+    # CONTACTS LINKED TO DOCUMENTS (proposals, orders, invoices)
+    # ============================================================================
+
+    DOCUMENT_ENDPOINTS = {"proposal": "proposals", "order": "orders", "invoice": "invoices"}
+
+    def _document_endpoint(self, document_type: str) -> str:
+        try:
+            return self.DOCUMENT_ENDPOINTS[document_type]
+        except KeyError:
+            raise ValueError(f"document_type must be one of {sorted(self.DOCUMENT_ENDPOINTS)}") from None
+
+    async def get_document_contacts(self, document_type: str, document_id: int) -> List[Dict[str, Any]]:
+        """Contacts linked to a proposal, order or invoice, with their role."""
+        endpoint = self._document_endpoint(document_type)
+        result = await self.request("GET", f"{endpoint}/{document_id}/contacts")
+        return result if isinstance(result, list) else []
+
+    async def add_document_contact(
+        self,
+        document_type: str,
+        document_id: int,
+        contact_id: int,
+        role: str = "CUSTOMER",
+        source: str = "external",
+    ) -> Dict[str, Any]:
+        """Link a contact to a proposal, order or invoice with a role (CUSTOMER, BILLING...)."""
+        endpoint = self._document_endpoint(document_type)
+        return await self.request(
+            "POST",
+            f"{endpoint}/{document_id}/contact/{int(contact_id)}/{quote(role, safe='')}",
+            params={"source": source},
+        )
+
+    async def delete_document_contact(
+        self,
+        document_type: str,
+        document_id: int,
+        contact_id: int,
+        role: str,
+    ) -> Dict[str, Any]:
+        """Unlink a contact (in the given role) from a proposal, order or invoice."""
+        endpoint = self._document_endpoint(document_type)
+        return await self.request(
+            "DELETE",
+            f"{endpoint}/{document_id}/contact/{int(contact_id)}/{quote(role, safe='')}",
+        )
+
+    # ============================================================================
     # CONTACT MANAGEMENT
     # ============================================================================
 
-    async def get_contacts(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Get list of contacts."""
-        params = {"limit": limit}
-        result = await self.request("GET", "contacts", params=params)
+    async def get_contacts(self, limit: int = 100, customer_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of contacts, optionally only those of one third party."""
+        params: Dict[str, Any] = {"limit": limit}
+        if customer_id is not None:
+            params["thirdparty_ids"] = str(customer_id)
+        try:
+            result = await self.request("GET", "contacts", params=params)
+        except DolibarrAPIError as exc:
+            # Dolibarr answers 404 when the filtered list is empty.
+            if exc.status_code == 404 and customer_id is not None:
+                return []
+            raise
         return result if isinstance(result, list) else []
 
     async def get_contact_by_id(self, contact_id: int) -> Dict[str, Any]:

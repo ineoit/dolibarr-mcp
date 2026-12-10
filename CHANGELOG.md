@@ -8,6 +8,10 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Added
 
+- Contacts linked to documents: `get_document_contacts`, `add_document_contact` and
+  `delete_document_contact` work on proposals, orders and invoices, with the contact's role (`CUSTOMER`,
+  `BILLING`, `SHIPPING`...) and source (third-party contact or Dolibarr user). `get_contacts` accepts
+  `customer_id` to list the contacts of one third party.
 - Commercial proposals (quotes): `get_proposals` (compact list filtered by customer and status, sorted
   and paginated), `get_proposal_by_id`, `create_proposal` (header and optional lines), `update_proposal`,
   `delete_proposal`, `add_proposal_line`, `update_proposal_line`, `delete_proposal_line` and
@@ -28,6 +32,8 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ### Changed
 
+- HTTP 400 errors now carry Dolibarr's own message (e.g. an unknown contact role) instead of a generic
+  "Validation failed".
 - Code formatted with black (line length 130) and isort; Markdown formatted with mdformat (wrap 105).
 - Pylint settings live in `pyproject.toml` (`[tool.pylint.messages_control]`) instead of per-file
   pragmas.
