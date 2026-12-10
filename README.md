@@ -17,7 +17,7 @@ coverage, and contributor workflows.
 
 ## ✨ Features
 
-- **Full ERP coverage** – CRUD tools for users, customers, products, invoices, orders, contacts,
+- **Full ERP coverage** – CRUD tools for users, customers, products, invoices, proposals, orders, contacts,
   projects, and raw API access.
 - **Advanced Search** – Server-side filtering for products, customers, and projects to minimize token
   usage and costs.
