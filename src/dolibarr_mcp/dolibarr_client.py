@@ -1005,12 +1005,13 @@ class DolibarrClient:
         payload = self._prepare_proposal_payload(self._merge_payload(data, **kwargs))
         if "duree_validite" not in payload:
             current = await self.request("GET", f"proposals/{proposal_id}")
-            try:
-                start, end = int(current.get("date")), int(current.get("fin_validite"))
-            except (AttributeError, TypeError, ValueError):
-                pass
-            else:
-                payload["duree_validite"] = max(0, round((end - start) / 86400))
+            start = current.get("date") if isinstance(current, dict) else None
+            end = current.get("fin_validite") if isinstance(current, dict) else None
+            if start is not None and end is not None:
+                try:
+                    payload["duree_validite"] = max(0, round((int(end) - int(start)) / 86400))
+                except (TypeError, ValueError):
+                    pass
         return await self.request("PUT", f"proposals/{proposal_id}", data=payload)
 
     async def delete_proposal(self, proposal_id: int) -> Dict[str, Any]:
