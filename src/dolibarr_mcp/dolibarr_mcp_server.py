@@ -38,8 +38,19 @@ from starlette.types import Receive, Scope, Send
 
 # Import our Dolibarr components
 from . import __version__
+from . import oauth as oauth_module
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
+from .oauth import (
+    OAuthAuthMiddleware,
+    SmartAuthTokenValidator,
+    current_oauth_api_key,
+    current_oauth_cache_key,
+    fetch_userinfo_api_key,
+    invalidate_cached_api_key,
+    resolve_dolibarr_api_key,
+    subject_user_id,
+)
 
 # Configure logging to stderr so it doesn't interfere with MCP protocol
 logging.basicConfig(
@@ -148,14 +159,91 @@ def _summarize_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summarize_supplier_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a supplier invoice, including the supplier's own ref."""
+    status = _to_int(invoice.get("status", invoice.get("statut")))
+    inv_type = _to_int(invoice.get("type"))
+    return {
+        "id": _to_int(invoice.get("id")),
+        "ref": invoice.get("ref"),
+        "ref_supplier": invoice.get("ref_supplier") or None,
+        "socid": _to_int(invoice.get("socid")),
+        "type": INVOICE_TYPE_LABELS.get(inv_type, inv_type) if inv_type is not None else None,
+        "date": _to_iso_date(invoice.get("date")),
+        "due_date": _to_iso_date(invoice.get("date_lim_reglement")),
+        "total_ht": invoice.get("total_ht"),
+        "total_tva": invoice.get("total_tva"),
+        "total_ttc": invoice.get("total_ttc"),
+        "status": INVOICE_STATUS_LABELS.get(status, status) if status is not None else None,
+        "paid": str(invoice.get("paye")) == "1",
+        "remain_to_pay": invoice.get("remaintopay"),
+    }
+
+
+def _summarize_supplier_invoice_template(template: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a supplier recurring invoice template (raw objects are large)."""
+    return {
+        "id": _to_int(template.get("id", template.get("rowid"))),
+        "ref": template.get("ref"),
+        "title": template.get("title", template.get("titre")),
+        "ref_supplier": template.get("ref_supplier") or None,
+        "socid": _to_int(template.get("socid", template.get("fk_soc"))),
+    }
+
+
+def _summarize_supplier_invoice_template_line(line: dict[str, Any]) -> dict[str, Any]:
+    """Compact view of a supplier recurring invoice template line."""
+    return {
+        "id": _to_int(line.get("id", line.get("rowid"))),
+        "description": line.get("description", line.get("desc")),
+        "pu_ht": line.get("pu_ht"),
+        "qty": line.get("qty"),
+        "tva_tx": line.get("tva_tx"),
+    }
+
+
+def _summarize_bank_account(account: dict[str, Any]) -> dict[str, Any]:
+    """Keep only id/label/bank of a bank account (raw objects are ~10 KB each)."""
+    return {
+        "id": _to_int(account.get("id")),
+        "label": account.get("label"),
+        "bank": account.get("bank"),
+    }
+
+
+def _summarize_bank_line(line: dict[str, Any]) -> dict[str, Any]:
+    """Compact view of a bank line for statement reconciliation (dates as YYYY-MM-DD)."""
+    return {
+        "rowid": line.get("rowid"),
+        "datev": _to_iso_date(line.get("datev")),
+        "dateo": _to_iso_date(line.get("dateo")),
+        "label": line.get("label"),
+        "amount": line.get("amount"),
+        "num_releve": line.get("num_releve"),
+        "rappro": bool(line.get("rappro")),
+    }
+
+
+def _summarize_social_contribution(contrib: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields useful to list social contributions (raw objects are ~10 KB each)."""
+    return {
+        "id": _to_int(contrib.get("id")),
+        "label": contrib.get("label"),
+        "type": _to_int(contrib.get("type", contrib.get("fk_type"))),
+        "amount": contrib.get("amount"),
+        "period": _to_int(contrib.get("period", contrib.get("perio" "de"))),
+        "paid": str(contrib.get("paye")) == "1",
+    }
+
+
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 _TEXT_MIME_PREFIXES = ("text/",)
 _TEXT_MIME_TYPES = ("application/xml", "application/json")
 
 
-def _summarize_document(doc: dict) -> dict:
+def _summarize_document(doc: dict, original_file: str | None = None) -> dict:
     """Compact view of a /documents entry, with the path download_document expects."""
-    name = doc.get("name")
+    name = doc.get("relativename") or doc.get("name")
     level1 = doc.get("level1name")
     timestamp = doc.get("date")
     date_iso = None
@@ -163,11 +251,37 @@ def _summarize_document(doc: dict) -> dict:
         date_iso = datetime.fromtimestamp(int(timestamp), timezone.utc).isoformat().replace("+00:00", "Z")
     return {
         "name": name,
-        "original_file": f"{level1}/{name}" if level1 else name,
+        "original_file": original_file or (f"{level1}/{name}" if level1 else name),
         "size": doc.get("size"),
         "date": date_iso,
         "type": doc.get("type"),
     }
+
+
+def _document_path_convention(modulepart: str) -> str:
+    """How ``original_file`` paths are built for a modulepart (upload/download)."""
+    if modulepart == "supplier_invoice":
+        return "{id mod 10}/{floor(id/10) mod 10}/{ref}/{filename} (pass both ref and id)"
+    if modulepart == "tax":
+        return "{charge rowid}/{filename} (pass the social-charge rowid as 'id' or 'subdir')"
+    if modulepart == "bank":
+        return "{account_id}/statement/{num}/{filename} (num = statement number YYYYMM, pass as 'subdir')"
+    return "{ref}/{filename}"
+
+
+async def _resolve_supplier_invoice_ref_id(client: DolibarrClient, ref: str | None, obj_id: int | None):
+    """Resolve the (ref, id) pair of a supplier invoice.
+
+    The stored document path embeds the numeric id, so both are needed.
+    """
+    if not ref and obj_id is not None:
+        invoice = await client.request("GET", f"supplierinvoices/{obj_id}")
+        ref = invoice.get("ref")
+    elif ref and obj_id is None:
+        found = await client.get_supplier_invoices(sqlfilters=f"(t.ref:=:'{_escape_sqlfilter(ref)}')", limit=1)
+        if found:
+            obj_id = int(found[0]["id"])
+    return ref, obj_id
 
 
 def _extract_pdf_attachments(data: bytes) -> list[dict]:
@@ -253,7 +367,7 @@ def _document_contents(downloaded: dict, modulepart: str, original_file: str, in
 
 
 RAW_API_TOOL = "dolibarr_raw_api"
-_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_")
+_WRITE_PREFIXES = ("create_", "update_", "delete_", "add_", "set_", "validate_", "pay_", "upload_")
 
 
 def is_write_tool(name: str) -> bool:
@@ -290,6 +404,27 @@ def _all_tools():
             name="get_status",
             description="Get Dolibarr system status and version information",
             inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        Tool(
+            name="get_dictionary",
+            description=(
+                "Get a Dolibarr setup dictionary (e.g. 'payment_types' for payment modes, "
+                "'event_types' for agenda event types). Returns one row per entry with its "
+                "instance-specific numeric 'id', its stable 'code' and its 'label'. Use this to "
+                "resolve codes like 'VIR' or 'AC_TEL' to the numeric ids this instance uses, "
+                "instead of hardcoding ids."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Dictionary name, e.g. 'payment_types' or 'event_types'",
+                    },
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
         ),
         # Search Tools
         Tool(
@@ -341,6 +476,37 @@ def _all_tools():
             },
         ),
         Tool(
+            name="search_thirdparties",
+            description=(
+                "Search third parties by name or alias, including supplier-only companies that "
+                "search_customers may not reach. Use kind to restrict the classification: "
+                "'customer', 'supplier' or 'any' (default). Apostrophes in the query are matched "
+                'via a single-character wildcard, so "O\'BRIEN" matches "O\'BRIEN".'
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search term for name or alias",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "any"],
+                        "description": "Third-party classification to search (default: any)",
+                        "default": "any",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of results",
+                        "default": 20,
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
             name="search_products_by_label",
             description=(
                 "Search products by label/description text. Use this when you only know the human-readable product "
@@ -360,6 +526,47 @@ def _all_tools():
                     },
                 },
                 "required": ["label_search"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="search_invoice_lines",
+            description=(
+                "Search invoice LINES (customer and/or supplier invoices) by description text, e.g. to find "
+                "purchases. match='contains' (default) is a case-insensitive substring match on the line "
+                "description, match='exact' requires the full description to equal the query. Dolibarr has no "
+                "global line search: the most recent invoices (up to max_invoices per type) are scanned and the "
+                "scan stops after 'limit' matches. Each result carries invoice_ref/invoice_id/socid to trace "
+                "the purchase back."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text to look for in the invoice line description"},
+                    "match": {
+                        "type": "string",
+                        "enum": ["contains", "exact"],
+                        "description": "'contains' = substring match (approximate), 'exact' = full description match",
+                        "default": "contains",
+                    },
+                    "invoice_type": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "any"],
+                        "description": "Which invoices to scan (default: any = both)",
+                        "default": "any",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of matching lines returned (default: 20)",
+                        "default": 20,
+                    },
+                    "max_invoices": {
+                        "type": "integer",
+                        "description": "Maximum number of invoices scanned per type (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
         ),
@@ -476,9 +683,10 @@ def _all_tools():
         Tool(
             name="get_customers",
             description=(
-                "Get an unfiltered paginated list of customers/third parties from Dolibarr. "
-                "Intended for debugging or browsing only. DO NOT use this tool to search by name or alias "
-                "(use the dedicated search_* tools such as search_customers instead)."
+                "Get a paginated list of customers/third parties from Dolibarr, optionally filtered "
+                "by thirdparty type via 'client'. Intended for debugging or browsing. DO NOT use this "
+                "tool to search by name or alias (use the dedicated search_* tools such as "
+                "search_customers instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -492,6 +700,11 @@ def _all_tools():
                         "type": "integer",
                         "description": "Page number, starting at 1 (default: 1)",
                         "default": 1,
+                    },
+                    "client": {
+                        "type": "integer",
+                        "enum": [0, 1, 2, 3],
+                        "description": "Filter on thirdparty type (llx_societe.client): 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
                     },
                 },
                 "additionalProperties": False,
@@ -567,6 +780,25 @@ def _all_tools():
                     "status": {
                         "type": "integer",
                         "description": "Status (1=Active, 0=Inactive)",
+                    },
+                    "idprof1": {
+                        "type": "string",
+                        "description": "Professional ID 1 (e.g. SIREN in France). Must be sent as idprof1, not 'siren': the API writes llx_societe.siren from the idprof1 property only",
+                    },
+                    "idprof2": {
+                        "type": "string",
+                        "description": "Professional ID 2 (e.g. SIRET in France). Must be sent as idprof2, not 'siret'",
+                    },
+                    "idprof3": {
+                        "type": "string",
+                        "description": "Professional ID 3 (e.g. APE/NAF code in France)",
+                    },
+                    "idprof4": {"type": "string", "description": "Professional ID 4"},
+                    "idprof5": {"type": "string", "description": "Professional ID 5"},
+                    "idprof6": {"type": "string", "description": "Professional ID 6"},
+                    "client": {
+                        "type": "integer",
+                        "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (llx_societe.client). Send as 'client', not 'type': 'type' maps to customer/supplier.",
                     },
                 },
                 "required": ["customer_id"],
@@ -1028,13 +1260,628 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        Tool(
+            name="pay_invoice",
+            description=(
+                "Record a payment on a CUSTOMER invoice (POST /invoices/{id}/payments pays the full "
+                "remaining amount). payment_mode accepts a dictionary code (e.g. VIR) or a numeric "
+                "payment_mode_id (resolve codes with get_dictionary('payment_types')). accountid is a "
+                "bank account id from GET /bankaccounts. closepaidinvoices=true marks the invoice paid "
+                "when the payment balances it. Supplier invoices are rejected with an error pointing to "
+                "pay_supplier_invoice; pass direction='supplier' (with amount) to pay one through this tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Invoice ID"},
+                    "payment_mode": {
+                        "type": ["string", "integer"],
+                        "description": "Payment mode code (e.g. 'VIR') or numeric payment_mode_id",
+                    },
+                    "accountid": {"type": "integer", "description": "Bank account ID (from /bankaccounts)"},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["customer", "supplier"],
+                        "description": "Invoice direction (default: customer). 'supplier' delegates to pay_supplier_invoice.",
+                        "default": "customer",
+                    },
+                    "payment_date": {
+                        "type": "string",
+                        "description": "Payment date (YYYY-MM-DD, default: today)",
+                    },
+                    "closepaidinvoices": {
+                        "type": "boolean",
+                        "description": "Close the invoice when the payment balances it (default: true)",
+                        "default": True,
+                    },
+                    "num_payment": {"type": "string", "description": "Payment number (optional)"},
+                    "comment": {"type": "string", "description": "Private note (optional)"},
+                    "amount": {
+                        "type": "number",
+                        "description": "Amount to pay (required when direction='supplier'; customer invoices are paid in full)",
+                    },
+                },
+                "required": ["invoice_id", "payment_mode"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_invoice_payments",
+            description=(
+                "List the payments recorded on an invoice, with date, amount, payment mode, "
+                "num_payment and bank account per payment. direction selects the customer "
+                "(GET /invoices/{id}/payments) or supplier (GET /supplierinvoices/{id}/payments) side."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Invoice ID"},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["customer", "supplier"],
+                        "description": "Invoice direction (default: customer)",
+                        "default": "customer",
+                    },
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
+        # Supplier Invoice Management
+        Tool(
+            name="get_supplier_invoices",
+            description=(
+                "List supplier invoices, newest first by default. Returns a compact summary per invoice "
+                "(ref, supplier ref, dates, totals, status, remaining amount) — never the raw objects. "
+                "Accepts a single filter condition per call (Dolibarr sqlfilters return 0 rows for combined "
+                "conditions): filter by supplier_id, ref_supplier or status, one at a time. "
+                "Use page to walk through larger result sets."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Only invoices of this supplier (Dolibarr socid).",
+                    },
+                    "ref_supplier": {
+                        "type": "string",
+                        "description": "Only invoices with this supplier invoice number (exact match).",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["draft", "unpaid", "paid", "cancelled"],
+                        "description": "Supplier invoice status filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of invoices per page (default: 20, max: 200).",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["date", "ref", "id"],
+                        "description": "Sort field (default: date).",
+                        "default": "date",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["desc", "asc"],
+                        "description": "Sort order (default: desc, newest first).",
+                        "default": "desc",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_supplier_invoice",
+            description=(
+                "Create a new supplier invoice draft for a supplier (socid), optionally with lines, then "
+                "add more lines with add_supplier_invoice_line. Use type=2 for a credit note (SA... ref, "
+                "negative amounts). Line fields are description/pu_ht/qty/tva_tx — desc/subprice do NOT "
+                "work on supplier invoice lines. Returns the new invoice_id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Supplier ID (Dolibarr socid of the third party)",
+                    },
+                    "ref_supplier": {
+                        "type": "string",
+                        "description": "The supplier's own invoice number (optional)",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Invoice label (optional)",
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Invoice date (YYYY-MM-DD)",
+                    },
+                    "due_date": {
+                        "type": "string",
+                        "description": "Due date (YYYY-MM-DD, optional)",
+                    },
+                    "type": {
+                        "type": "integer",
+                        "enum": [0, 2],
+                        "description": "0 = standard invoice (default), 2 = credit note",
+                        "default": 0,
+                    },
+                    "lines": {
+                        "type": "array",
+                        "description": "Lines to add to the new draft",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "description": {"type": "string", "description": "Line description"},
+                                "pu_ht": {"type": "number", "description": "Unit price (net)"},
+                                "qty": {"type": "number", "description": "Quantity"},
+                                "tva_tx": {"type": "number", "description": "VAT rate (optional)"},
+                                "product_id": {"type": "integer", "description": "Product ID to link (optional)"},
+                                "product_type": {
+                                    "type": "integer",
+                                    "description": "Type of line (0=Product, 1=Service)",
+                                    "default": 0,
+                                },
+                            },
+                            "required": ["description", "pu_ht", "qty"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["supplier_id", "date"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_supplier_invoice_line",
+            description=(
+                "Add a line to a draft supplier invoice. Only description/pu_ht/qty/tva_tx are honored by "
+                "Dolibarr (desc/subprice are rejected). Adding a line to a validated invoice is an error."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                    "description": {"type": "string", "description": "Line description"},
+                    "pu_ht": {"type": "number", "description": "Unit price (net)"},
+                    "qty": {"type": "number", "description": "Quantity"},
+                    "tva_tx": {"type": "number", "description": "VAT rate (optional)"},
+                    "product_id": {"type": "integer", "description": "Product ID (optional)"},
+                    "product_type": {"type": "integer", "description": "Type (0=Product, 1=Service)", "default": 0},
+                },
+                "required": ["invoice_id", "description", "pu_ht", "qty"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice_line",
+            description=(
+                "Update an existing line of a draft supplier invoice. Only the given fields change; the "
+                "others keep their current values. Only description/pu_ht/qty/tva_tx are supported."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                    "line_id": {"type": "integer", "description": "Line ID to update"},
+                    "description": {"type": "string", "description": "New description"},
+                    "pu_ht": {"type": "number", "description": "New unit price (net)"},
+                    "qty": {"type": "number", "description": "New quantity"},
+                    "tva_tx": {"type": "number", "description": "New VAT rate"},
+                },
+                "required": ["invoice_id", "line_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="validate_supplier_invoice",
+            description="Validate a draft supplier invoice (returns the final SI... ref; SA... for credit notes).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                    "warehouse_id": {
+                        "type": "integer",
+                        "description": "Warehouse ID for stock increase (optional)",
+                        "default": 0,
+                    },
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="set_supplier_invoice_to_draft",
+            description="Set a validated supplier invoice back to draft (the ref and payments are kept).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="set_supplier_invoice_paid",
+            description="Mark a validated supplier invoice as paid.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice",
+            description=(
+                "Update a supplier invoice: label and/or ref_supplier (the supplier's own invoice number). "
+                "Works on validated and paid invoices."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                    "label": {"type": "string", "description": "New label"},
+                    "ref_supplier": {"type": "string", "description": "New supplier invoice number"},
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="pay_supplier_invoice",
+            description=(
+                "Record a payment on a SUPPLIER invoice (POST /supplierinvoices/{id}/payments; the raw "
+                "endpoint takes its fields only as query parameters, handled here). payment_mode accepts a "
+                "dictionary code (e.g. VIR) or a numeric payment_mode_id (resolve codes with "
+                "get_dictionary('payment_types')). accountid is a bank account id from GET /bankaccounts. "
+                "closepaidinvoices=true closes the invoice when the amount balances it. Returns the new "
+                "payment id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Supplier invoice ID"},
+                    "amount": {"type": "number", "description": "Amount to pay"},
+                    "payment_mode": {
+                        "type": ["string", "integer"],
+                        "description": "Payment mode code (e.g. 'VIR') or numeric payment_mode_id",
+                    },
+                    "accountid": {"type": "integer", "description": "Bank account ID (from /bankaccounts)"},
+                    "payment_date": {
+                        "type": "string",
+                        "description": "Payment date (YYYY-MM-DD, default: today)",
+                    },
+                    "closepaidinvoices": {
+                        "type": "boolean",
+                        "description": "Close the invoice when the payment balances it (default: true)",
+                        "default": True,
+                    },
+                    "num_payment": {"type": "string", "description": "Payment number (optional)"},
+                    "comment": {"type": "string", "description": "Private note (optional)"},
+                },
+                "required": ["invoice_id", "amount", "payment_mode"],
+                "additionalProperties": False,
+            },
+        ),
+        # Supplier Recurring Invoice Templates
+        Tool(
+            name="get_supplier_invoice_templates",
+            description=(
+                "List supplier recurring invoice templates (llx_facture_fourn_rec), optionally of one "
+                "supplier, as compact rows. Stock Dolibarr exposes no REST endpoint for these objects: "
+                "on instances without it the call returns an explicit error pointing at the UI "
+                "(fourn/facture/card-rec.php), and it starts working automatically once a Dolibarr "
+                "release ships the endpoint."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Only templates of this supplier (Dolibarr socid).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of templates per page (default: 100, max: 200).",
+                        "default": 100,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_supplier_invoice_template",
+            description=(
+                "Get one supplier recurring invoice template with its lines (description, pu_ht, qty, "
+                "tva_tx). Generated drafts copy title, ref_supplier and the line prices/quantities from "
+                "the template. Same endpoint-availability caveat as get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice_template",
+            description=(
+                "Update a supplier recurring invoice template: title (label) and/or ref_supplier (the "
+                "supplier's own reference on generated drafts). Same endpoint-availability caveat as "
+                "get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                    "title": {"type": "string", "description": "New template title (label)"},
+                    "label": {"type": "string", "description": "Alias for title"},
+                    "ref_supplier": {"type": "string", "description": "New supplier reference"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice_template_line",
+            description=(
+                "Update a line of a supplier recurring invoice template: pu_ht (unit price net) and/or "
+                "qty. Only the given fields change; the others keep their current values. Same "
+                "endpoint-availability caveat as get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                    "line_id": {"type": "integer", "description": "Template line ID to update"},
+                    "pu_ht": {"type": "number", "description": "New unit price (net)"},
+                    "qty": {"type": "number", "description": "New quantity"},
+                },
+                "required": ["template_id", "line_id"],
+                "additionalProperties": False,
+            },
+        ),
+        # Bank Management (statement reconciliation)
+        Tool(
+            name="get_bank_accounts",
+            description=(
+                "List the bank accounts as compact rows (id, label, bank). The raw API objects are "
+                "~10 KB each; this returns only what is needed to pick an account for get_bank_lines."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of accounts to return (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_bank_lines",
+            description=(
+                "List the bank lines of an account as compact rows (rowid, datev, dateo, label, amount, "
+                "num_releve, rappro flag) for statement reconciliation - the raw objects are ~10 KB each. "
+                "Filters: from/to (YYYY-MM-DD, on the value date datev), label_contains, num_releve "
+                "(bank statement number, e.g. '2026/02'), amount (exact). Filtering is done server-side "
+                "with one single-condition sqlfilters call per filter, merged locally: this endpoint "
+                "rejects the 't.' prefix and multi-condition filters, so they are never sent. Fetch one "
+                "month with e.g. from='2026-02-01', to='2026-02-28'."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account_id": {"type": "integer", "description": "Bank account id (from get_bank_accounts)"},
+                    "from": {"type": "string", "description": "Only lines with datev on/after this date (YYYY-MM-DD)"},
+                    "to": {"type": "string", "description": "Only lines with datev on/before this date (YYYY-MM-DD)"},
+                    "label_contains": {"type": "string", "description": "Only lines whose label contains this text"},
+                    "num_releve": {"type": "string", "description": "Only lines of this bank statement (e.g. '2026/02')"},
+                    "amount": {"type": "number", "description": "Only lines with exactly this amount"},
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of lines returned (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "required": ["account_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_bank_line_links",
+            description=(
+                "Resolve the objects linked to a batch of bank lines in ONE call (each lookup costs ~1s "
+                "server-side): GET /bankaccounts/{id}/lines/{line_id}/links per line. Payment-generated "
+                "lines carry labels like '(SocialContributionPayment)' or '(SupplierInvoicePayment)'; "
+                "the links tell which charge/invoice/payment was settled (type, label, url_id). "
+                "Returns {line_id: [links]}."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account_id": {"type": "integer", "description": "Bank account id (from get_bank_accounts)"},
+                    "line_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Bank line ids (rowid from get_bank_lines) to resolve in one batch",
+                    },
+                },
+                "required": ["account_id", "line_ids"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_bank_line",
+            description=(
+                "Create a manual bank line on an account (POST /bankaccounts/{id}/lines). This is the "
+                "only place num_releve (bank statement number) can be set through the API, for "
+                "a-posteriori reconciliation. date/datev accept YYYY-MM-DD or a Unix timestamp; type is "
+                "a payment mode code (VIR, LIQ, CHQ, CB, PRE...). Returns the new line id (rowid)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "account_id": {"type": "integer", "description": "Bank account id (from get_bank_accounts)"},
+                    "date": {"type": ["string", "integer"], "description": "Operation date (YYYY-MM-DD or Unix timestamp)"},
+                    "type": {"type": "string", "description": "Payment mode code (VIR, LIQ, CHQ, CB, PRE...)"},
+                    "label": {"type": "string", "description": "Label of the line"},
+                    "amount": {"type": "number", "description": "Amount (negative for debits)"},
+                    "datev": {
+                        "type": ["string", "integer"],
+                        "description": "Value date (YYYY-MM-DD or Unix timestamp, default: same as date)",
+                    },
+                    "num_releve": {"type": "string", "description": "Bank statement number (e.g. '2026/02')"},
+                },
+                "required": ["account_id", "date", "type", "label", "amount"],
+                "additionalProperties": False,
+            },
+        ),
+        # Social Contributions (charges and taxes)
+        Tool(
+            name="get_social_contributions",
+            description=(
+                "List social contributions (URSSAF, apprenticeship tax, CFE, insurance contributions...) "
+                "as a compact summary (id, label, type, amount, period, paid flag) - the raw objects are "
+                "~10 KB each. Optional filters: period (YYYY-MM-DD or timestamp), type (contribution type "
+                "id, e.g. 1), paid (true/false)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of charges to return (default: 100)",
+                        "default": 100,
+                    },
+                    "page": {"type": "integer", "description": "Page number, starts at 1 (default: 1)", "default": 1},
+                    "period": {
+                        "type": ["string", "integer"],
+                        "description": "Only charges of this period (YYYY-MM-DD or Unix timestamp)",
+                    },
+                    "type": {"type": "integer", "description": "Only charges of this contribution type id (fk_type)"},
+                    "paid": {"type": "boolean", "description": "Only paid (true) or unpaid (false) charges"},
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_social_contribution",
+            description=(
+                "Create a social contribution (charge/tax). Accepts the friendly names 'type' and 'period' "
+                "(YYYY-MM-DD or Unix timestamp), translated to the server-side 'fk_type'/'period' - the raw "
+                "the raw 'type'/French-period fields are never sent. The charge is created unpaid: 'paye' follows the "
+                "payments recorded with add_social_contribution_payment. A charge that has a supporting "
+                "document (e.g. a tax notice received before the direct debit) is created unpaid and the "
+                "payment is recorded in the month of the debit."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "Label of the charge"},
+                    "type": {"type": "integer", "description": "Contribution type id (fk_type, e.g. 1)"},
+                    "amount": {"type": "number", "description": "Amount of the charge"},
+                    "date_ech": {"type": ["string", "integer"], "description": "Due date (YYYY-MM-DD or Unix timestamp)"},
+                    "period": {
+                        "type": ["string", "integer"],
+                        "description": "Period of the charge (YYYY-MM-DD or Unix timestamp)",
+                    },
+                },
+                "required": ["label", "type", "amount", "date_ech", "period"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_social_contribution",
+            description=(
+                "Update a social contribution (label, amount, type, date_ech, period). Same friendly-name "
+                "translation as create_social_contribution: 'type'/'period' are sent as 'fk_type'/'period', "
+                "never as the raw 'type'/French-period fields."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contribution_id": {"type": "integer", "description": "Social contribution ID"},
+                    "label": {"type": "string", "description": "New label"},
+                    "type": {"type": "integer", "description": "New contribution type id (fk_type)"},
+                    "amount": {"type": "number", "description": "New amount"},
+                    "date_ech": {"type": ["string", "integer"], "description": "New due date (YYYY-MM-DD or Unix timestamp)"},
+                    "period": {"type": ["string", "integer"], "description": "New period (YYYY-MM-DD or Unix timestamp)"},
+                },
+                "required": ["contribution_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_social_contribution_payment",
+            description=(
+                "Record a payment on a social contribution (POST /socialcontributions/{id}/payments). "
+                "payment_mode accepts a dictionary code (e.g. VIR) or a numeric payment_mode_id (resolve "
+                "codes with get_dictionary('payment_types')). accountid is a bank account id from "
+                "GET /bankaccounts and creates the linked bank line. The charge's paid flag ('paye') "
+                "follows these payments; closepaidcontrib=true (default) closes it when fully paid. "
+                "Returns the new payment id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contribution_id": {"type": "integer", "description": "Social contribution ID"},
+                    "amount": {"type": "number", "description": "Amount to pay"},
+                    "payment_mode": {
+                        "type": ["string", "integer"],
+                        "description": "Payment mode code (e.g. 'VIR') or numeric payment_mode_id",
+                    },
+                    "accountid": {"type": "integer", "description": "Bank account ID (from /bankaccounts)"},
+                    "payment_date": {"type": "string", "description": "Payment date (YYYY-MM-DD, default: today)"},
+                    "num_payment": {"type": "string", "description": "Payment number (optional)"},
+                    "note": {"type": "string", "description": "Note on the payment (optional)"},
+                    "closepaidcontrib": {
+                        "type": "boolean",
+                        "description": "Close the charge when the payment balances it (default: true)",
+                        "default": True,
+                    },
+                },
+                "required": ["contribution_id", "amount", "payment_mode"],
+                "additionalProperties": False,
+            },
+        ),
         # Order Management CRUD
         Tool(
             name="get_orders",
             description=(
-                "Get a paginated list of orders from Dolibarr, optionally filtered by status. "
-                "Use this for overviews or reporting. Not suitable for searching specific orders by customer, project "
-                "or reference (there is no server-side search here)."
+                "Get a paginated list of orders from Dolibarr, optionally filtered by status or by "
+                "order number (ref prefix). "
+                "Use this for overviews or reporting. Not suitable for searching specific orders by customer "
+                "or project (there is no server-side search here)."
             ),
             inputSchema={
                 "type": "object",
@@ -1047,6 +1894,10 @@ def _all_tools():
                     "status": {
                         "type": "string",
                         "description": "Order status filter",
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the order number by prefix (e.g. 'CO26' matches 'CO2601-0007')",
                     },
                 },
                 "additionalProperties": False,
@@ -1350,7 +2201,9 @@ def _all_tools():
             description=(
                 "Get the details of exactly one contact by numeric ID. "
                 "Use this only when you already know the internal Dolibarr contact_id. "
-                "Do not pass name or email here."
+                "Do not pass name or email here. "
+                "Note: phone can be filled in the database yet be returned as null; "
+                "trust a sqlfilters match on t.phone over a null read."
             ),
             inputSchema={
                 "type": "object",
@@ -1397,6 +2250,14 @@ def _all_tools():
                     "lastname": {"type": "string", "description": "Last name"},
                     "email": {"type": "string", "description": "Email address"},
                     "phone": {"type": "string", "description": "Phone number"},
+                    "socid": {
+                        "type": "integer",
+                        "description": "Move the contact to this third party (company) ID",
+                    },
+                    "fk_soc": {
+                        "type": "integer",
+                        "description": "Alias of socid; either one moves the contact, both are sent to Dolibarr",
+                    },
                 },
                 "required": ["contact_id"],
                 "additionalProperties": False,
@@ -1421,9 +2282,10 @@ def _all_tools():
         Tool(
             name="get_projects",
             description=(
-                "Get a paginated list of projects from Dolibarr, optionally filtered by status. "
+                "Get a paginated list of projects from Dolibarr, optionally filtered by status or by "
+                "project number (ref prefix). "
                 "Use this for overviews or when you need to iterate through project pages. "
-                "Do not use this to search for a project by name or reference (use search_projects instead)."
+                "Do not use this to search for a project by name (use search_projects instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -1442,6 +2304,10 @@ def _all_tools():
                         "type": "integer",
                         "description": "Project status filter (e.g. 0=draft, 1=open, 2=closed)",
                         "default": 1,
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the project number by prefix (e.g. 'PJ26' matches 'PJ2601-0001')",
                     },
                 },
                 "additionalProperties": False,
@@ -1557,13 +2423,253 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Project tasks & consumed time
+        Tool(
+            name="create_task",
+            description=(
+                "Create a task on a project. The given 'ref' is required by the API and becomes the "
+                "final task reference (no automatic TK number is generated); 'label' is the task title."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "integer", "description": "Project ID the task belongs to"},
+                    "ref": {"type": "string", "description": "Task reference (used as-is, required)"},
+                    "label": {"type": "string", "description": "Task label/title (required)"},
+                },
+                "required": ["project_id", "ref", "label"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_task_time",
+            description=(
+                "Add a consumed-time entry to a task. 'date' is stored as UTC: pass "
+                "'YYYY-MM-DD HH:MM:SS' (interpreted as UTC), a Unix timestamp, or an explicitly-zoned "
+                "ISO string. 'duration' is in seconds (3600 = 1h); 'user_id' 0 = connected user."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer", "description": "Task ID"},
+                    "date": {
+                        "type": ["string", "integer"],
+                        "description": "Entry date (UTC; 'YYYY-MM-DD HH:MM:SS', epoch, or zoned ISO string)",
+                    },
+                    "duration": {"type": "integer", "description": "Duration in seconds"},
+                    "user_id": {"type": "integer", "description": "User ID (0 = connected user)", "default": 0},
+                    "note": {"type": "string", "description": "Note", "default": ""},
+                },
+                "required": ["task_id", "date", "duration"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_task_time",
+            description=(
+                "Correct a consumed-time entry of a task (same fields as add_task_time); "
+                "'timespent_id' is the entry id returned by get_task_timespent."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer", "description": "Task ID"},
+                    "timespent_id": {"type": "integer", "description": "Consumed-time entry ID"},
+                    "date": {
+                        "type": ["string", "integer"],
+                        "description": "Entry date (UTC; 'YYYY-MM-DD HH:MM:SS', epoch, or zoned ISO string)",
+                    },
+                    "duration": {"type": "integer", "description": "Duration in seconds"},
+                    "user_id": {"type": "integer", "description": "User ID (0 = connected user)", "default": 0},
+                    "note": {"type": "string", "description": "Note", "default": ""},
+                },
+                "required": ["task_id", "timespent_id", "date", "duration"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_task_time",
+            description="Delete a consumed-time entry of a task; 'timespent_id' is the entry id returned by get_task_timespent.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer", "description": "Task ID"},
+                    "timespent_id": {"type": "integer", "description": "Consumed-time entry ID"},
+                },
+                "required": ["task_id", "timespent_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_task_timespent",
+            description=(
+                "Consumed-time entries of one task. Raw API rows prefix every field with "
+                "'timespent_line_'; this tool maps them to clean names (id, date, datehour, duration, "
+                "fk_user, note, ...) and surfaces 'total_duration' in seconds."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer", "description": "Task ID"},
+                },
+                "required": ["task_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_project_timespent",
+            description=(
+                "Consolidated consumed time of a project: surfaces 'total_duration' in seconds and the "
+                "individual entries (each tagged with its task_id). Project-scoped list endpoints can "
+                "wrongly return empty, so the tool falls back to direct per-task reads."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "integer", "description": "Project ID"},
+                },
+                "required": ["project_id"],
+                "additionalProperties": False,
+            },
+        ),
+        # Interventions (fichinter)
+        Tool(
+            name="get_interventions",
+            description=(
+                "List intervention sheets (fichinter) as compact summaries with the fields "
+                "'id', 'ref', 'socid', 'fk_project', 'status', 'description'."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Max rows (default 100)", "default": 100},
+                    "page": {"type": "integer", "description": "Page, starts at 1 (default 1)", "default": 1},
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the sheet number by prefix (e.g. 'FI26' matches 'FI2601-0042')",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_intervention",
+            description=(
+                "One intervention sheet by ID. Lines are compact: 'id', 'desc', 'date' " "(Unix timestamp), 'duration' (seconds)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "intervention_id": {"type": "integer", "description": "Intervention (fichinter) ID"},
+                },
+                "required": ["intervention_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="create_intervention",
+            description=(
+                "Create a project-linked intervention sheet. Requires 'project_id' (fk_project), "
+                "'socid' (thirdparty) and 'description'."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "integer", "description": "Project ID the sheet belongs to (fk_project, required)"},
+                    "socid": {"type": "integer", "description": "Thirdparty ID (required)"},
+                    "description": {"type": "string", "description": "Sheet description (required)"},
+                },
+                "required": ["project_id", "socid", "description"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="add_intervention_line",
+            description=(
+                "Add a line to an intervention sheet. 'description' (the write side rejects 'desc'), "
+                "'date' (Unix timestamp; a 'YYYY-MM-DD HH:MM:SS' string is read as UTC) and 'duration' "
+                "in seconds (3600 = 1h). An open sheet accepts lines dated on other days."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "intervention_id": {"type": "integer", "description": "Intervention (fichinter) ID"},
+                    "description": {"type": "string", "description": "Line description"},
+                    "date": {
+                        "type": ["string", "integer"],
+                        "description": "Line date (Unix timestamp, or 'YYYY-MM-DD HH:MM:SS' read as UTC)",
+                    },
+                    "duration": {"type": "integer", "description": "Duration in seconds"},
+                },
+                "required": ["intervention_id", "description", "date", "duration"],
+                "additionalProperties": False,
+            },
+        ),
+        # Agenda events
+        Tool(
+            name="create_agenda_event",
+            description=(
+                "Create an agenda event (POST /agendaevents). Requires 'label', 'datep' and 'datef' "
+                "(Unix timestamps, or 'YYYY-MM-DD HH:MM:SS' read as UTC), 'userownerid' and the event "
+                "type as 'type_code' (a code like 'AC_TEL' listed by get_dictionary('event_types')) or "
+                "'type' (its numeric dictionary id; both are resolved through the dictionary). Optional: "
+                "'socid' (third party to link), 'percentage' (0-100, 100 = completed), 'note' (stored as "
+                "note_private), 'contact_id' (accepted by the API but NOT persisted by upstream Dolibarr)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type_code": {
+                        "type": "string",
+                        "description": "Event type code, e.g. 'AC_TEL' (see get_dictionary('event_types')); a numeric id string also works",
+                    },
+                    "type": {
+                        "type": "integer",
+                        "description": "Numeric event type id from get_dictionary('event_types') (alternative to type_code)",
+                    },
+                    "label": {"type": "string", "description": "Event label/title"},
+                    "datep": {
+                        "type": ["integer", "string"],
+                        "description": "Start (Unix timestamp, or 'YYYY-MM-DD HH:MM:SS' read as UTC)",
+                    },
+                    "datef": {
+                        "type": ["integer", "string"],
+                        "description": "End (Unix timestamp, or 'YYYY-MM-DD HH:MM:SS' read as UTC)",
+                    },
+                    "socid": {"type": "integer", "description": "Third party ID to link the event to"},
+                    "userownerid": {"type": "integer", "description": "User ID owning the event (required by the API)"},
+                    "percentage": {"type": "integer", "description": "Completion percentage (0-100, 100 = completed)"},
+                    "note": {"type": "string", "description": "Private note (stored as note_private)"},
+                    "contact_id": {
+                        "type": "integer",
+                        "description": "Contact ID: accepted by the API but NOT persisted by upstream Dolibarr",
+                    },
+                },
+                "required": ["label", "datep", "datef", "userownerid"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_agenda_event",
+            description="Get one agenda event by id (GET /agendaevents/{id}), including type_code, label, datep/datef, socid, percentage and note_private.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "integer", "description": "Agenda event ID"},
+                },
+                "required": ["event_id"],
+                "additionalProperties": False,
+            },
+        ),
         # Documents
         Tool(
             name="get_documents",
             description=(
                 "List the files attached to a Dolibarr object (generated PDFs, Factur-X PDFs, uploaded files). "
                 "Identify the object by its ref (e.g. 'FA2024-0001') or numeric id. Each entry includes "
-                "'original_file', to pass to download_document."
+                "'original_file', to pass to download_document. If the instance cannot list a modulepart "
+                "(tax, bank, ...), the result degrades explicitly: it returns the modulepart, the path "
+                "convention and the object refs so files can still be located with download_document."
             ),
             inputSchema={
                 "type": "object",
@@ -1572,12 +2678,26 @@ def _all_tools():
                         "type": "string",
                         "description": (
                             "Object type: invoice, supplier_invoice, order, supplier_order, propal, "
-                            "shipment, contract, thirdparty, product, expensereport, member, user "
-                            "(Dolibarr also accepts its French names: facture, commande, societe...)."
+                            "shipment, contract, thirdparty, product, expensereport, member, user, tax "
+                            "(social charges), bank (statements) (Dolibarr also accepts its French names: "
+                            "facture, commande, societe...)."
                         ),
                     },
                     "ref": {"type": "string", "description": "Object reference (e.g. 'FA2024-0001')."},
-                    "id": {"type": "integer", "description": "Object numeric id (alternative to ref)."},
+                    "id": {
+                        "type": "integer",
+                        "description": "Object numeric id (alternative to ref). For 'tax' this is the "
+                        "social-charge rowid; for 'bank' the bank account id.",
+                    },
+                    "subdir": {
+                        "type": "string",
+                        "description": "Subdirectory identifying the files when no ref applies: "
+                        "'{account_id}/statement/{num}' for 'bank' (statement number YYYYMM).",
+                    },
+                    "filename_contains": {
+                        "type": "string",
+                        "description": "Only files whose name/label contains this text (case-insensitive)",
+                    },
                 },
                 "required": ["modulepart"],
                 "additionalProperties": False,
@@ -1595,17 +2715,92 @@ def _all_tools():
                 "properties": {
                     "modulepart": {
                         "type": "string",
-                        "description": "Same object type as used with get_documents (e.g. 'invoice').",
+                        "description": "Same object type as used with get_documents (e.g. 'invoice', "
+                        "'supplier_invoice', 'tax', 'bank'). 'supplier_invoice' is normalized to the "
+                        "endpoint's 'invoice_supplier' internally.",
                     },
                     "original_file": {
                         "type": "string",
-                        "description": "Relative path from get_documents (e.g. 'FA2024-0001/FA2024-0001_facturx.pdf').",
+                        "description": "Relative path from get_documents (e.g. 'FA2024-0001/FA2024-0001_facturx.pdf', "
+                        "or '0/0/SI2601-0009/scan.pdf' for supplier_invoice, '{rowid}/scan.pdf' for tax, "
+                        "'{account_id}/statement/{num}/releve.pdf' for bank).",
                     },
                     "include_file": {
                         "type": "boolean",
                         "default": True,
                         "description": "Return the binary file itself (default true). Set false to get only "
                         "metadata and extracted embedded files (smaller response).",
+                    },
+                },
+                "required": ["modulepart", "original_file"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="upload_document",
+            description=(
+                "Attach a file to a Dolibarr object (POST /documents/upload). The file content is "
+                "base64 and is sent in the JSON body, so large files (tested with a 1 MB PDF) work. "
+                "Returns the stored file name and its 'original_file' path (use it with "
+                "download_document / delete_document). Path conventions computed internally: "
+                "supplier_invoice -> '{id mod 10}/{floor(id/10) mod 10}/{ref}/{filename}' (pass both "
+                "ref and id), tax -> subdir = social-charge rowid, bank -> subdir = "
+                "'{account_id}/statement/{num}' (statement number YYYYMM), other moduleparts -> "
+                "'{ref}/{filename}'. With overwrite=true (default) an existing file is replaced "
+                "instead of being left untouched."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "modulepart": {
+                        "type": "string",
+                        "description": (
+                            "Object type, same names as get_documents: invoice/facture, supplier_invoice, "
+                            "order, supplier_order, propal, contract, thirdparty, product, expensereport, "
+                            "tax (social charges), bank (statements), ..."
+                        ),
+                    },
+                    "ref": {"type": "string", "description": "Object reference (e.g. 'FA2024-0001', 'SI2601-0009')."},
+                    "id": {
+                        "type": "integer",
+                        "description": "Object numeric id. Required (with ref) for supplier_invoice, "
+                        "whose path embeds the id; resolved from ref when omitted.",
+                    },
+                    "subdir": {
+                        "type": "string",
+                        "description": "Subdirectory when no ref applies: social-charge rowid for 'tax', "
+                        "'{account_id}/statement/{num}' for 'bank'.",
+                    },
+                    "filename": {"type": "string", "description": "Name of the file to create (e.g. 'scan.pdf')."},
+                    "filecontent": {"type": "string", "description": "File content, base64-encoded."},
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Replace the file if it already exists (default true).",
+                    },
+                },
+                "required": ["modulepart", "filename", "filecontent"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="delete_document",
+            description=(
+                "Delete an attached file (DELETE /documents with modulepart + original_file, e.g. "
+                "from get_documents or upload_document). Deleting an already-deleted file (404 "
+                "'File not found') counts as success."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "modulepart": {
+                        "type": "string",
+                        "description": "Same object type as used with upload_document (e.g. 'supplier_invoice').",
+                    },
+                    "original_file": {
+                        "type": "string",
+                        "description": "Relative path as returned by upload_document / get_documents "
+                        "(e.g. '0/0/SI2601-0009/scan.pdf').",
                     },
                 },
                 "required": ["modulepart", "original_file"],
@@ -1840,6 +3035,13 @@ async def handle_call_tool(name: str, arguments: dict):
         # Initialize the config and client
         config = Config()
 
+        # In OAuth mode the request carries the authenticated user's own
+        # DOLIBARR_API_KEY (resolved by OAuthAuthMiddleware); use it so API
+        # calls run with that user's rights instead of the bootstrap key.
+        oauth_api_key = current_oauth_api_key.get()
+        if oauth_api_key:
+            config.dolibarr_api_key = oauth_api_key
+
         if not is_tool_allowed(name, config):
             denied = {
                 "error": "Forbidden",
@@ -1859,6 +3061,9 @@ async def handle_call_tool(name: str, arguments: dict):
             elif name == "get_status":
                 result = await client.get_status()
 
+            elif name == "get_dictionary":
+                result = await client.get_dictionary(arguments["name"])
+
             # Search Tools
             elif name == "search_products_by_ref":
                 ref_prefix = _escape_sqlfilter(arguments["ref_prefix"])
@@ -1871,6 +3076,28 @@ async def handle_call_tool(name: str, arguments: dict):
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
                 result = await client.search_customers(sqlfilters=sqlfilters, limit=limit)
+
+            elif name == "search_invoice_lines":
+                result = await client.search_invoice_lines(
+                    query=arguments["query"],
+                    invoice_type=arguments.get("invoice_type", "any"),
+                    match=arguments.get("match", "contains"),
+                    limit=arguments.get("limit", 20),
+                    max_invoices=arguments.get("max_invoices", 100),
+                )
+
+            elif name == "search_thirdparties":
+                query = _escape_sqlfilter(arguments["query"])
+                kind = arguments.get("kind", "any")
+                limit = arguments.get("limit", 20)
+                if kind not in ("customer", "supplier", "any"):
+                    raise ValueError(f"Invalid kind: {kind!r} (expected customer, supplier or any)")
+                sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
+                if kind == "customer":
+                    sqlfilters += " AND (t.client:!=:0)"
+                elif kind == "supplier":
+                    sqlfilters += " AND (t.fournisseur:=:1)"
+                result = await client.search_thirdparties(sqlfilters=sqlfilters, limit=limit)
 
             elif name == "search_products_by_label":
                 label_search = _escape_sqlfilter(arguments["label_search"])
@@ -1919,7 +3146,12 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Customer Management
             elif name == "get_customers":
-                result = await client.get_customers(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+                client_type = arguments.get("client")
+                if client_type is not None and client_type not in (0, 1, 2, 3):
+                    raise ValueError(f"Invalid client: {client_type!r} (expected 0, 1, 2 or 3)")
+                result = await client.get_customers(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), client=client_type
+                )
 
             elif name == "get_customer_by_id":
                 result = await client.get_customer_by_id(arguments["customer_id"])
@@ -2020,9 +3252,158 @@ async def handle_call_tool(name: str, arguments: dict):
                 invoice_id = arguments.pop("invoice_id")
                 result = await client.validate_invoice(invoice_id, **arguments)
 
+            elif name == "pay_invoice":
+                invoice_id = arguments.pop("invoice_id")
+                result = await client.pay_invoice(invoice_id, **arguments)
+
+            elif name == "get_invoice_payments":
+                result = await client.get_invoice_payments(
+                    arguments["invoice_id"], direction=arguments.get("direction", "customer")
+                )
+
+            # Supplier Invoice Management
+            elif name == "get_supplier_invoices":
+                limit = max(1, min(int(arguments.get("limit", 20)), INVOICE_LIST_MAX_LIMIT))
+                sort_by = arguments.get("sort_by", "date")
+                sort_order = arguments.get("sort_order", "desc")
+                if sort_by not in INVOICE_SORT_FIELDS:
+                    raise ValueError(f"sort_by must be one of {sorted(INVOICE_SORT_FIELDS)}")
+                if sort_order not in ("asc", "desc"):
+                    raise ValueError("sort_order must be 'asc' or 'desc'")
+                # Dolibarr sqlfilters on /supplierinvoices need the t. prefix and only
+                # honor one condition per call, so map at most one filter here.
+                conditions = []
+                if arguments.get("supplier_id") is not None:
+                    conditions.append(f"(t.fk_soc:=:{int(arguments['supplier_id'])})")
+                if arguments.get("ref_supplier"):
+                    ref_supplier = _escape_sqlfilter(str(arguments["ref_supplier"]))
+                    conditions.append(f"(t.ref_supplier:=:'{ref_supplier}')")
+                if arguments.get("status"):
+                    status_ids = {label: code for code, label in INVOICE_STATUS_LABELS.items()}
+                    if arguments["status"] not in status_ids:
+                        raise ValueError(f"status must be one of {sorted(status_ids)}")
+                    conditions.append(f"(t.fk_statut:=:{status_ids[arguments['status']]})")
+                if len(conditions) > 1:
+                    raise ValueError(
+                        "get_supplier_invoices accepts a single filter condition per call "
+                        "(combined sqlfilters return 0 rows); call it once per condition"
+                    )
+                invoices = await client.get_supplier_invoices(
+                    limit=limit,
+                    sqlfilters=conditions[0] if conditions else None,
+                    page=max(0, int(arguments.get("page", 0))),
+                    sortfield=INVOICE_SORT_FIELDS[sort_by],
+                    sortorder=sort_order.upper(),
+                )
+                result = [_summarize_supplier_invoice(inv) for inv in invoices]
+
+            elif name == "create_supplier_invoice":
+                result = await client.create_supplier_invoice(**arguments)
+
+            elif name == "add_supplier_invoice_line":
+                invoice_id = arguments.pop("invoice_id")
+                result = await client.add_supplier_invoice_line(invoice_id, **arguments)
+
+            elif name == "update_supplier_invoice_line":
+                invoice_id = arguments.pop("invoice_id")
+                line_id = arguments.pop("line_id")
+                result = await client.update_supplier_invoice_line(invoice_id, line_id, **arguments)
+
+            elif name == "validate_supplier_invoice":
+                invoice_id = arguments.pop("invoice_id")
+                result = await client.validate_supplier_invoice(invoice_id, **arguments)
+
+            elif name == "set_supplier_invoice_to_draft":
+                result = await client.set_supplier_invoice_to_draft(arguments["invoice_id"])
+
+            elif name == "set_supplier_invoice_paid":
+                result = await client.set_supplier_invoice_paid(arguments["invoice_id"])
+
+            elif name == "update_supplier_invoice":
+                invoice_id = arguments.pop("invoice_id")
+                result = await client.update_supplier_invoice(invoice_id, **arguments)
+
+            elif name == "pay_supplier_invoice":
+                invoice_id = arguments.pop("invoice_id")
+                result = await client.pay_supplier_invoice(invoice_id, **arguments)
+
+            # Supplier Recurring Invoice Templates
+            elif name == "get_supplier_invoice_templates":
+                templates = await client.get_supplier_invoice_templates(
+                    limit=max(1, min(int(arguments.get("limit", 100)), 200)),
+                    supplier_id=arguments.get("supplier_id"),
+                    page=max(0, int(arguments.get("page", 0))),
+                )
+                result = [_summarize_supplier_invoice_template(t) for t in templates]
+
+            elif name == "get_supplier_invoice_template":
+                template = await client.get_supplier_invoice_template(arguments["template_id"])
+                result = _summarize_supplier_invoice_template(template)
+                result["lines"] = [_summarize_supplier_invoice_template_line(line) for line in template.get("lines", [])]
+
+            elif name == "update_supplier_invoice_template":
+                template_id = arguments.pop("template_id")
+                result = await client.update_supplier_invoice_template(template_id, **arguments)
+
+            elif name == "update_supplier_invoice_template_line":
+                template_id = arguments.pop("template_id")
+                line_id = arguments.pop("line_id")
+                result = await client.update_supplier_invoice_template_line(template_id, line_id, **arguments)
+
+            # Bank Management
+            elif name == "get_bank_accounts":
+                accounts = await client.get_bank_accounts(limit=max(1, min(int(arguments.get("limit", 100)), 200)))
+                result = [_summarize_bank_account(a) for a in accounts]
+
+            elif name == "get_bank_lines":
+                account_id = arguments.pop("account_id")
+                lines = await client.get_bank_lines(
+                    account_id,
+                    from_date=arguments.get("from"),
+                    to_date=arguments.get("to"),
+                    label_contains=arguments.get("label_contains"),
+                    num_releve=arguments.get("num_releve"),
+                    amount=arguments.get("amount"),
+                    limit=max(1, min(int(arguments.get("limit", 100)), 1000)),
+                )
+                result = [_summarize_bank_line(line) for line in lines]
+
+            elif name == "get_bank_line_links":
+                result = await client.get_bank_line_links(
+                    arguments["account_id"], [int(line_id) for line_id in arguments["line_ids"]]
+                )
+
+            elif name == "create_bank_line":
+                account_id = arguments.pop("account_id")
+                result = await client.create_bank_line(account_id, **arguments)
+
+            # Social Contributions
+            elif name == "get_social_contributions":
+                contributions = await client.get_social_contributions(
+                    limit=max(1, min(int(arguments.get("limit", 100)), 200)),
+                    page=max(1, int(arguments.get("page", 1))),
+                    period=arguments.get("period"),
+                    type=arguments.get("type"),
+                    paid=arguments.get("paid"),
+                )
+                result = [_summarize_social_contribution(c) for c in contributions]
+
+            elif name == "create_social_contribution":
+                result = await client.create_social_contribution(**arguments)
+
+            elif name == "update_social_contribution":
+                contribution_id = arguments.pop("contribution_id")
+                result = await client.update_social_contribution(contribution_id, **arguments)
+
+            elif name == "add_social_contribution_payment":
+                contribution_id = arguments.pop("contribution_id")
+                result = await client.add_social_contribution_payment(contribution_id, **arguments)
+
             # Order Management
             elif name == "get_orders":
-                result = await client.get_orders(limit=arguments.get("limit", 100), status=arguments.get("status"))
+                result = await client.get_orders(
+                    limit=arguments.get("limit", 100), status=arguments.get("status"), ref=arguments.get("ref")
+                )
 
             elif name == "get_order_by_id":
                 result = await client.get_order_by_id(arguments["order_id"])
@@ -2110,7 +3491,10 @@ async def handle_call_tool(name: str, arguments: dict):
             # Project Management
             elif name == "get_projects":
                 result = await client.get_projects(
-                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), status=arguments.get("status")
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    status=arguments.get("status"),
+                    ref=arguments.get("ref"),
                 )
 
             elif name == "get_project_by_id":
@@ -2132,9 +3516,93 @@ async def handle_call_tool(name: str, arguments: dict):
             elif name == "delete_project":
                 result = await client.delete_project(arguments["project_id"])
 
+            # Project tasks & consumed time
+            elif name == "create_task":
+                result = await client.create_task(
+                    project_id=arguments["project_id"],
+                    ref=arguments["ref"],
+                    label=arguments["label"],
+                )
+
+            elif name == "add_task_time":
+                result = await client.add_task_time(
+                    task_id=arguments["task_id"],
+                    date=arguments["date"],
+                    duration=arguments["duration"],
+                    user_id=arguments.get("user_id", 0),
+                    note=arguments.get("note", ""),
+                )
+
+            elif name == "update_task_time":
+                result = await client.update_task_time(
+                    task_id=arguments["task_id"],
+                    timespent_id=arguments["timespent_id"],
+                    date=arguments["date"],
+                    duration=arguments["duration"],
+                    user_id=arguments.get("user_id", 0),
+                    note=arguments.get("note", ""),
+                )
+
+            elif name == "delete_task_time":
+                result = await client.delete_task_time(
+                    task_id=arguments["task_id"],
+                    timespent_id=arguments["timespent_id"],
+                )
+
+            elif name == "get_task_timespent":
+                result = await client.get_task_timespent(arguments["task_id"])
+
+            elif name == "get_project_timespent":
+                result = await client.get_project_timespent(arguments["project_id"])
+
+            # Interventions (fichinter)
+            elif name == "get_interventions":
+                result = await client.get_interventions(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), ref=arguments.get("ref")
+                )
+
+            elif name == "get_intervention":
+                result = await client.get_intervention(arguments["intervention_id"])
+
+            elif name == "create_intervention":
+                result = await client.create_intervention(
+                    project_id=arguments["project_id"],
+                    socid=arguments["socid"],
+                    description=arguments["description"],
+                )
+
+            elif name == "add_intervention_line":
+                result = await client.add_intervention_line(
+                    intervention_id=arguments["intervention_id"],
+                    description=arguments["description"],
+                    date=arguments["date"],
+                    duration=arguments["duration"],
+                )
+
+            # Agenda events
+            elif name == "create_agenda_event":
+                result = await client.create_agenda_event(
+                    label=arguments["label"],
+                    datep=arguments["datep"],
+                    datef=arguments["datef"],
+                    userownerid=arguments["userownerid"],
+                    type_code=arguments.get("type_code"),
+                    type=arguments.get("type"),
+                    socid=arguments.get("socid"),
+                    percentage=arguments.get("percentage"),
+                    note=arguments.get("note"),
+                    contact_id=arguments.get("contact_id"),
+                )
+
+            elif name == "get_agenda_event":
+                result = await client.get_agenda_event(arguments["event_id"])
+
             # Documents
             elif name == "get_documents":
-                if not arguments.get("ref") and arguments.get("id") is None:
+                modulepart = arguments["modulepart"]
+                ref = arguments.get("ref")
+                obj_id = arguments.get("id")
+                if not ref and obj_id is None:
                     return _error_result(
                         {
                             "error": "Bad Request",
@@ -2142,12 +3610,42 @@ async def handle_call_tool(name: str, arguments: dict):
                             "message": "Provide either 'ref' or 'id'.",
                         }
                     )
-                docs = await client.get_documents(
-                    arguments["modulepart"],
-                    ref=arguments.get("ref"),
-                    id=arguments.get("id"),
-                )
-                result = [_summarize_document(d) for d in docs]
+                if modulepart == "supplier_invoice":
+                    # The stored path embeds the numeric id: resolve whichever of ref/id is missing.
+                    ref, obj_id = await _resolve_supplier_invoice_ref_id(client, ref, obj_id)
+                extra = {"subdir": arguments["subdir"]} if arguments.get("subdir") else {}
+                if arguments.get("filename_contains"):
+                    extra["filename_contains"] = arguments["filename_contains"]
+                try:
+                    docs = await client.get_documents(modulepart, ref=ref, id=obj_id, **extra)
+                except DolibarrAPIError as exc:
+                    # The listing endpoint does not implement this modulepart (tax, bank, ...):
+                    # degrade explicitly with the path convention and object refs.
+                    result = {
+                        "modulepart": modulepart,
+                        "ref": ref,
+                        "id": obj_id,
+                        "subdir": arguments.get("subdir"),
+                        "listing": "unavailable",
+                        "reason": exc.message,
+                        "path_convention": _document_path_convention(modulepart),
+                        "hint": "Build 'original_file' from path_convention (upload_document returns the "
+                        "exact path) and pass it to download_document.",
+                    }
+                else:
+                    result = [
+                        _summarize_document(
+                            d,
+                            original_file=(
+                                DolibarrClient._document_original_file(
+                                    "supplier_invoice", d.get("relativename") or d.get("name") or "", ref=ref, id=obj_id
+                                )
+                                if modulepart == "supplier_invoice"
+                                else None
+                            ),
+                        )
+                        for d in docs
+                    ]
 
             elif name == "download_document":
                 downloaded = await client.download_document(arguments["modulepart"], arguments["original_file"])
@@ -2157,6 +3655,25 @@ async def handle_call_tool(name: str, arguments: dict):
                     arguments["original_file"],
                     include_file=arguments.get("include_file", True),
                 )
+
+            elif name == "upload_document":
+                modulepart = arguments["modulepart"]
+                ref = arguments.get("ref")
+                obj_id = arguments.get("id")
+                if modulepart == "supplier_invoice":
+                    ref, obj_id = await _resolve_supplier_invoice_ref_id(client, ref, obj_id)
+                result = await client.upload_document(
+                    modulepart,
+                    filename=arguments["filename"],
+                    filecontent=arguments["filecontent"],
+                    ref=ref,
+                    id=obj_id,
+                    subdir=arguments.get("subdir"),
+                    overwrite=arguments.get("overwrite", True),
+                )
+
+            elif name == "delete_document":
+                result = await client.delete_document(arguments["modulepart"], arguments["original_file"])
 
             # Ticket Management
             elif name == "get_tickets":
@@ -2196,6 +3713,10 @@ async def handle_call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     except DolibarrAPIError as e:
+        # Renew on API failure: a 401/403 means the cached per-user key was
+        # revoked/rotated - drop it so the next request re-resolves it.
+        if e.status_code in (401, 403) and current_oauth_api_key.get():
+            invalidate_cached_api_key(oauth_module.active_api_key_cache, current_oauth_cache_key.get())
         error_payload = e.response_data or {
             "error": "Dolibarr API Error",
             "status": e.status_code or 500,
@@ -2321,14 +3842,77 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
         async def __call__(self, scope: Scope, receive: Receive, send: Send):
             await self.handler(scope, receive, send)
 
+    token_validator: SmartAuthTokenValidator | None = None
+    api_key_resolver = None
+    if config.oauth_enabled:
+        if not config.oauth_audience:
+            raise RuntimeError(
+                "OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth): without it, "
+                "tokens issued for another OAuth client would be accepted."
+            )
+        token_validator = SmartAuthTokenValidator(
+            issuer=config.effective_oauth_issuer,
+            jwks_uri=config.effective_oauth_jwks_uri,
+            audience=config.oauth_audience,
+            required_scopes=config.oauth_required_scope_list,
+            leeway_seconds=config.oauth_leeway_seconds,
+            jwks_cache_seconds=config.oauth_jwks_cache_seconds,
+        )
+        # After OAuth validation, resolve the authenticated user's own
+        # DOLIBARR_API_KEY so API calls run with that user's rights.
+        api_key_cache = oauth_module.active_api_key_cache
+
+        userinfo_url = f"{config.effective_oauth_issuer}/oauth/userinfo"
+
+        async def resolve_user_api_key(claims, token):
+            # Prefer the user's own key exposed by SmartAuth userinfo (scope
+            # "dolibarr_api"): no bootstrap key needed. Fall back to resolving
+            # llx_user.api_key through the Dolibarr API with the bootstrap key.
+            sub = str(claims.get("sub", ""))
+            key = await fetch_userinfo_api_key(
+                userinfo_url, token, sub, api_key_cache, cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds
+            )
+            if key:
+                return key
+            user_id = subject_user_id(claims)
+            if user_id is None:
+                return None
+            return await resolve_dolibarr_api_key(
+                config.dolibarr_url,
+                config.dolibarr_api_key,
+                user_id,
+                api_key_cache,
+                cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds,
+                cache_key=sub,
+            )
+
+        api_key_resolver = resolve_user_api_key
+
     @asynccontextmanager
     async def lifespan(app):
         async with session_manager.run():
-            yield
+            try:
+                yield
+            finally:
+                if token_validator is not None:
+                    await token_validator.close()
 
     async def asgi_handler(scope, receive, send):
         """Adapter to call the StreamableHTTPSessionManager with ASGI signature."""
         await session_manager.handle_request(scope, receive, send)
+
+    async def protected_resource_metadata(scope, receive, send):
+        """RFC 9728 Protected Resource Metadata, served without authentication."""
+        from starlette.responses import JSONResponse
+
+        await JSONResponse(
+            {
+                "resource": config.effective_public_url,
+                "authorization_servers": [config.effective_oauth_issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": config.oauth_required_scope_list or ["openid"],
+            }
+        )(scope, receive, send)
 
     asgi_endpoint = ASGIEndpoint(asgi_handler)
 
@@ -2346,15 +3930,34 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
                 allow_credentials=False,
             )
         )
-    if config.mcp_http_token:
+    if token_validator is not None:
+        # OAuth2 (SmartAuth) is the default authentication for the HTTP listener.
+        # Added after CORS so preflight requests are answered before auth.
+        middleware.append(
+            Middleware(
+                OAuthAuthMiddleware,
+                validator=token_validator,
+                api_key_resolver=api_key_resolver,
+                allow_server_key_fallback=config.oauth_allow_server_key_fallback,
+            )
+        )
+    elif config.mcp_http_token:
+        # Legacy static bearer token (MCP_AUTH_MODE=token).
         # Added after CORS so preflight requests are answered before auth.
         middleware.append(Middleware(BearerAuthMiddleware, token=config.mcp_http_token))
 
-    return Starlette(
-        routes=[
+    routes = []
+    if token_validator is not None:
+        routes.append(Route("/.well-known/oauth-protected-resource", ASGIEndpoint(protected_resource_metadata), methods=["GET"]))
+    routes.extend(
+        [
             Route("/", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
             Route("/{path:path}", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
-        ],
+        ]
+    )
+
+    return Starlette(
+        routes=routes,
         middleware=middleware,
         lifespan=lifespan,
     )
@@ -2362,13 +3965,16 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
 
 async def _run_http_server(config: Config) -> None:
     """Run the MCP server over HTTP (StreamableHTTP)."""
-    if not config.mcp_http_token and not config.http_host_is_loopback:
+    if not config.http_auth_active and not config.http_host_is_loopback:
         raise RuntimeError(
             f"Refusing to listen on {config.mcp_http_host} without authentication: "
-            "set MCP_HTTP_TOKEN (or bind MCP_HTTP_HOST to 127.0.0.1)."
+            "configure OAuth2 (SmartAuth, default) or set MCP_HTTP_TOKEN with "
+            "MCP_AUTH_MODE=token (or bind MCP_HTTP_HOST to 127.0.0.1)."
         )
-    if not config.mcp_http_token:
-        print("⚠️  MCP_HTTP_TOKEN not set - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    if not config.http_auth_active:
+        print("⚠️  No authentication configured - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    elif config.oauth_enabled:
+        print(f"🔐 OAuth2 authentication via SmartAuth issuer {config.effective_oauth_issuer}", file=sys.stderr)
 
     session_manager = StreamableHTTPSessionManager(server, json_response=False, stateless=False)
     app = _build_http_app(session_manager, config)

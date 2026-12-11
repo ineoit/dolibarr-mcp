@@ -21,8 +21,22 @@ services:
       # Inside the container the listener must bind all interfaces;
       # exposure is restricted by the host port binding below.
       MCP_HTTP_HOST: 0.0.0.0
-      # Mandatory: every HTTP request must send "Authorization: Bearer <token>"
-      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:?MCP_HTTP_TOKEN must be set (openssl rand -hex 32)}
+      # Authentication (default): OAuth2 access tokens issued by the SmartAuth module
+      # on the Dolibarr instance, validated against the issuer JWKS. Every HTTP request
+      # must send "Authorization: Bearer <access_token>".
+      # Modes are mutually exclusive: MCP_AUTH_MODE=oauth + MCP_HTTP_TOKEN, or
+      # MCP_AUTH_MODE=token without MCP_HTTP_TOKEN, fail at startup.
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-oauth}
+      OAUTH_ISSUER: ${OAUTH_ISSUER:-}
+      OAUTH_JWKS_URI: ${OAUTH_JWKS_URI:-}
+      # MANDATORY in OAuth mode (the server refuses to start without it).
+      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:?OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth)}
+      OAUTH_REQUIRED_SCOPES: ${OAUTH_REQUIRED_SCOPES:-}
+      OAUTH_API_KEY_CACHE_TTL_SECONDS: ${OAUTH_API_KEY_CACHE_TTL_SECONDS:-300}
+      OAUTH_ALLOW_SERVER_KEY_FALLBACK: ${OAUTH_ALLOW_SERVER_KEY_FALLBACK:-false}
+      # Legacy static bearer, only with MCP_AUTH_MODE=token (mandatory there when
+      # MCP_HTTP_HOST is not loopback). Generate with: openssl rand -hex 32
+      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:-}
       MCP_CORS_ORIGINS: ${MCP_CORS_ORIGINS:-}
 
       # Tool policy

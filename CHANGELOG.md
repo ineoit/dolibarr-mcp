@@ -6,6 +6,12 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: `dolibarr_raw_api` is no longer exposed by default. Clients that relied on the raw
+  passthrough tool must now set `MCP_ENABLE_RAW_API=true` to list and call it (it is also hidden in
+  `MCP_READ_ONLY` mode).
+
 ### Added
 
 - Commercial proposals (quotes): `get_proposals` (compact list filtered by customer and status, sorted
@@ -13,30 +19,50 @@ All notable changes to the Dolibarr MCP Server are documented here. The project 
   `delete_proposal`, `add_proposal_line`, `update_proposal_line`, `delete_proposal_line` and
   `validate_proposal`. Dates are given as `YYYY-MM-DD`; `update_proposal` keeps the validity period,
   which Dolibarr otherwise resets to its default on every header update.
+
 - Pre-commit configuration (`.pre-commit-config.yaml`): mdformat, pre-commit-hooks, yamllint, codespell,
   pyupgrade, bandit, autoflake, black, isort, flake8, pylint and mypy, every hook pinned by commit SHA.
   Enable locally with `pre-commit install`. Contributed by mdeweerd (#15 to #28).
+
 - GitHub Actions `pre-commit` workflow (`.github/workflows/pre-commit.yml`): runs all hooks on every pull
   request and on `main`, plus a `test` job running the test suite.
+
+- `search_invoice_lines`: search invoice lines (customer and/or supplier invoices) by description text,
+  e.g. to find purchases. `match='contains'` (default) is a case-insensitive substring match,
+  `match='exact'` a full-description match. Dolibarr has no global line search, so the most recent
+  invoices (up to `max_invoices` per type) are scanned; results carry `invoice_ref`/`invoice_id`/`socid`.
+
+- `get_projects`, `get_orders` and `get_interventions` accept a `ref` filter (prefix match on the object
+  number, sent as `sqlfilters=(t.ref:like:'X%')`); `get_documents` accepts `filename_contains` to filter
+  listed files by name (applied locally).
+
+- OAuth2 authentication for the HTTP listener, now the default access mode (`MCP_AUTH_MODE=oauth`):
+  clients authenticate with an access token issued by the
+  [SmartAuth](https://github.com/dolismartmaker/smartauth) module on the Dolibarr instance (authorization
+  code + PKCE or client credentials) and send it as `Authorization: Bearer <token>`. Tokens are RS256
+  JWTs validated against the issuer JWKS (`OAUTH_ISSUER` derived from `DOLIBARR_URL`, `OAUTH_JWKS_URI`,
+  optional `OAUTH_AUDIENCE` / `OAUTH_REQUIRED_SCOPES` checks) in `src/dolibarr_mcp/oauth.py`; RFC 9728
+  `/.well-known/oauth-protected-resource` metadata is published. The legacy static bearer remains
+  available with `MCP_AUTH_MODE=token` + `MCP_HTTP_TOKEN`. After OAuth validation the server resolves the
+  authenticated user's own `llx_user.api_key` (bootstrap `DOLIBARR_API_KEY` on `GET /users/{id}`, cached
+  per user) and runs Dolibarr API calls with that per-user key.
+
+- `get_customers` accepts an optional `client` filter (0=Other, 1=Customer, 2=Prospect,
+  3=Customer+Prospect), sent to Dolibarr as `sqlfilters=(t.client:=:N)` on `GET /thirdparties`.
+
+- `update_customer` accepts `client` (integer: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect),
+  which maps to `llx_societe.client`. Send it as `client`, not `type`: on update, `type` is mapped to the
+  customer/supplier flags (`client`/`fournisseur`), a different semantic.
+
+- `update_customer` accepts `idprof1` to `idprof6` (strings, e.g. SIREN/SIRET/APE for France). Verified
+  against Dolibarr 24.0: `PUT /thirdparties/{id}` writes `llx_societe.siren`/`siret`/`ape` from the
+  `idprof1`/`idprof2`/`idprof3` properties, so the `idprof*` keys (as returned by GET) must be used —
+  `siren`/`siret` in the payload are a silent no-op.
+
 - GitHub Actions integration workflow (`.github/workflows/integration.yml`): runs `pytest -m integration`
   against a real Dolibarr instance (MariaDB service + demo dump + PHP built-in server). The Dolibarr
   tarball and demo dump are cached with `actions/cache` keyed on `DOLIBARR_TEST_REF`, so no Docker image
   is built and nothing is re-downloaded per pipeline. Setup scripts in `.github/scripts/`.
-- Integration tests for the MCP server itself (`tests/integration/test_mcp_server.py`): initialize over
-  STDIO, version reported, `get_status` through the server.
-- Dependabot configuration for pre-commit hooks and GitHub Actions (weekly).
-
-### Changed
-
-- Code formatted with black (line length 130) and isort; Markdown formatted with mdformat (wrap 105).
-- Pylint settings live in `pyproject.toml` (`[tool.pylint.messages_control]`) instead of per-file
-  pragmas.
-- Unused imports removed, type annotations completed so that mypy passes.
-
-### Fixed
-
-- `get_status` connection fallbacks used bare `except:` clauses, which also swallowed interruptions
-  (Ctrl-C, task cancellation); they now catch `Exception` only, and the final error keeps its cause.
 
 ## [1.4.0] - 2026-11-25
 

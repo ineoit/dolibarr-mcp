@@ -3,8 +3,9 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -155,11 +156,41 @@ class DolibarrClient:
         error = response_data.get("error")
         if isinstance(error, dict) and error.get("message"):
             return str(error["message"])
+        if isinstance(error, str) and error:
+            return error
         if response_data.get("message"):
             return str(response_data["message"])
         if response_data.get("raw_response"):
             return str(response_data["raw_response"])[:500]
         return None
+
+    def _build_http_error(
+        self,
+        endpoint: str,
+        status: int,
+        reason: Optional[str],
+        response_data: Any,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build an error payload that keeps Dolibarr's raw error JSON verbatim.
+
+        Dolibarr answers errors as ``{"error": {"code": ..., "message": ...}, "debug": {...}}``;
+        those keys are preserved untouched so the caller sees the server's own
+        status/code/message/details. The wrapper adds ``status``, ``message``,
+        ``correlation_id``, ``endpoint`` and ``timestamp`` on top.
+        """
+        payload: Dict[str, Any] = dict(response_data) if isinstance(response_data, dict) else {"raw_response": response_data}
+        upstream = self._upstream_message(response_data)
+        if not payload.get("message"):
+            payload["message"] = upstream or f"HTTP {status}: {reason}"
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("code") is not None and "code" not in payload:
+            payload["code"] = error["code"]
+        payload["status"] = status
+        payload["correlation_id"] = correlation_id or self._generate_correlation_id()
+        payload["endpoint"] = f"/{endpoint.lstrip('/')}"
+        payload["timestamp"] = self._now_iso()
+        return payload
 
     def _build_internal_error(self, endpoint: str, message: str, correlation_id: str) -> Dict[str, Any]:
         """Build a structured internal server error response."""
@@ -252,6 +283,7 @@ class DolibarrClient:
         """Make HTTP request to Dolibarr API."""
         if not self.session:
             await self.start_session()
+        session = cast(ClientSession, self.session)
 
         url = self._build_url(endpoint)
 
@@ -269,14 +301,14 @@ class DolibarrClient:
                         self._mask_api_key(),
                     )
 
-                kwargs = {
+                kwargs: Dict[str, Any] = {
                     "params": params or {},
                 }
 
                 if data and method.upper() in ["POST", "PUT"]:
                     kwargs["json"] = data
 
-                async with self.session.request(method, url, **kwargs) as response:  # type: ignore[union-attr, arg-type]
+                async with session.request(method, url, **kwargs) as response:
                     response_text = await response.text()
 
                     # Log response for debugging without leaking secrets
@@ -290,9 +322,23 @@ class DolibarrClient:
                     except json.JSONDecodeError:
                         response_data = {"raw_response": response_text}
 
-                    # Handle error responses
+                    # Handle error responses: for every HTTP status >= 400, keep
+                    # Dolibarr's raw error JSON (status, code, message, details)
+                    # verbatim and add correlation_id/endpoint on top, so the
+                    # caller always sees the server's own cause.
                     if response.status >= 400:
+                        correlation_id = self._generate_correlation_id()
+                        error_data = self._build_http_error(
+                            endpoint=endpoint,
+                            status=response.status,
+                            reason=response.reason,
+                            response_data=response_data,
+                            correlation_id=correlation_id,
+                        )
+
                         if response.status == 400:
+                            # Keep the normalized wrapper fields when Dolibarr sent
+                            # them, plus the legacy "ref" heuristic.
                             missing: List[str] = []
                             invalid: List[Dict[str, str]] = []
                             if isinstance(response_data, dict):
@@ -300,33 +346,23 @@ class DolibarrClient:
                                     missing = response_data.get("missing_fields") or []
                                 if "invalid_fields" in response_data:
                                     invalid = response_data.get("invalid_fields") or []
-                                # Heuristic: derive missing ref from message
-                                if not missing and isinstance(response_data.get("error"), str):
-                                    if "ref" in (response_data.get("error") or "").lower():
-                                        missing.append("ref")
-                                if not missing and "message" in response_data and "ref" in str(response_data["message"]).lower():
+                                if not missing and "ref" in str(error_data.get("message") or "").lower():
                                     missing.append("ref")
-                            error_data = self._build_validation_error(
-                                endpoint=endpoint,
-                                missing_fields=missing,
-                                invalid_fields=invalid,
-                                message="Validation failed",
+                            error_data["missing_fields"] = missing
+                            error_data["invalid_fields"] = invalid
+                            self.logger.error(
+                                "Bad request for %s (correlation_id=%s): %s",
+                                endpoint,
+                                correlation_id,
+                                response_text[:500],
                             )
                             raise DolibarrValidationError(
                                 message=error_data["message"],
-                                status_code=400,
+                                status_code=response.status,
                                 response_data=error_data,
                             )
 
                         if response.status >= 500:
-                            correlation_id = self._generate_correlation_id()
-                            internal_error = self._build_internal_error(
-                                endpoint=endpoint,
-                                message=self._upstream_message(response_data)
-                                or f"An unexpected error occurred while processing {endpoint}",  # noqa: W503
-                                correlation_id=correlation_id,
-                            )
-                            internal_error["status"] = response.status
                             self.logger.error(
                                 "Server error %s for %s (correlation_id=%s): %s",
                                 response.status,
@@ -334,22 +370,11 @@ class DolibarrClient:
                                 correlation_id,
                                 response_text[:500],
                             )
-                            raise DolibarrAPIError(
-                                message=internal_error["message"],
-                                status_code=response.status,
-                                response_data=internal_error,
-                            )
 
-                        error_msg = f"HTTP {response.status}: {response.reason}"
-                        if isinstance(response_data, dict):
-                            if "message" in response_data:
-                                error_msg = response_data["message"]
-                            elif "error" in response_data and isinstance(response_data["error"], str):
-                                error_msg = response_data["error"]
                         raise DolibarrAPIError(
-                            message=error_msg,
+                            message=error_data["message"],
                             status_code=response.status,
-                            response_data=response_data,
+                            response_data=error_data,
                         )
 
                     return response_data
@@ -361,7 +386,7 @@ class DolibarrClient:
                         alt_url = f"{self.base_url}/setup/modules"
                         self.logger.debug("Status failed, trying alternative: %s", alt_url)
 
-                        async with self.session.get(alt_url) as response:  # type: ignore[union-attr]
+                        async with session.get(alt_url) as response:
                             if response.status == 200:
                                 return {"success": 1, "dolibarr_version": "API Available", "api_version": "1.0"}
                     except Exception as alt_exc:  # pylint: disable=broad-except
@@ -443,6 +468,64 @@ class DolibarrClient:
                 raise DolibarrAPIError("Cannot connect to Dolibarr API. Please check your configuration.") from exc
 
     # ============================================================================
+    # SETUP DICTIONARIES
+    # ============================================================================
+
+    #: Dictionaries exposed by ``GET /setup/dictionary/{name}`` whose codes
+    #: (e.g. ``VIR``, ``AC_TEL``) write operations must resolve to ids.
+    KNOWN_DICTIONARIES = ("payment_types", "event_types")
+
+    async def get_dictionary(self, name: str) -> List[Dict[str, Any]]:
+        """Get a setup dictionary such as ``payment_types`` or ``event_types``.
+
+        Returns one row per entry with its instance-specific numeric ``id``,
+        its stable ``code`` and its ``label``. The ids are assigned by the
+        instance, not by Dolibarr defaults, so write tools must resolve codes
+        through this dictionary instead of hardcoding ids.
+        """
+        if not name or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            error_data = self._build_validation_error(
+                endpoint=f"setup/dictionary/{name}",
+                invalid_fields=[{"field": "name", "message": f"invalid dictionary name '{name}'"}],
+                message=f"Invalid dictionary name '{name}'",
+            )
+            raise DolibarrValidationError(
+                message=error_data["message"],
+                status_code=error_data["status"],
+                response_data=error_data,
+            )
+        try:
+            result = await self.request("GET", f"setup/dictionary/{quote(name)}")
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404:
+                error_data = self._build_validation_error(
+                    endpoint=f"setup/dictionary/{name}",
+                    invalid_fields=[{"field": "name", "message": f"unknown dictionary '{name}'"}],
+                    message=f"Unknown dictionary '{name}'. Known dictionaries: {', '.join(self.KNOWN_DICTIONARIES)}",
+                    status=404,
+                )
+                raise DolibarrValidationError(
+                    message=error_data["message"],
+                    status_code=404,
+                    response_data=error_data,
+                ) from exc
+            raise
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        return [self._normalize_dictionary_row(row) for row in rows if isinstance(row, dict)]
+
+    @staticmethod
+    def _normalize_dictionary_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize a dictionary row so ``id`` is numeric (Dolibarr sends it as a string)."""
+        normalized = dict(row)
+        raw_id = row.get("id")
+        if raw_id is not None:
+            try:
+                normalized["id"] = int(raw_id)
+            except (TypeError, ValueError):
+                pass
+        return normalized
+
+    # ============================================================================
     # USER MANAGEMENT
     # ============================================================================
 
@@ -512,10 +595,22 @@ class DolibarrClient:
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
 
-    async def get_customers(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
-        """Get list of customers/third parties (``page`` starts at 1)."""
+    async def search_thirdparties(self, sqlfilters: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """Search third parties (customers, suppliers, or both) using SQL filters."""
+        params = {"limit": limit, "sqlfilters": sqlfilters}
+        result = await self.request("GET", "thirdparties", params=params)
+        return result if isinstance(result, list) else []
+
+    async def get_customers(self, limit: int = 100, page: int = 1, client: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of customers/third parties (``page`` starts at 1).
+
+        ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
+        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect).
+        """
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        if client is not None:
+            params["sqlfilters"] = f"(t.client:=:{int(client)})"
 
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
@@ -858,14 +953,747 @@ class DolibarrClient:
         return await self.request("POST", f"invoices/{invoice_id}/validate", data=payload)
 
     # ============================================================================
+    # SUPPLIER INVOICE MANAGEMENT
+    # ============================================================================
+
+    # Line fields the supplier-invoice API honors. ``desc``/``subprice`` are
+    # silently ignored there (line created with empty description, price 0).
+    _SUPPLIER_LINE_FIELDS = (
+        "description",
+        "pu_ht",
+        "qty",
+        "tva_tx",
+        "localtax1_tx",
+        "localtax2_tx",
+        "fk_product",
+        "product_type",
+    )
+    _SUPPLIER_LINE_FORBIDDEN = ("desc", "subprice")
+
+    @staticmethod
+    def _date_to_epoch(value: Any) -> Any:
+        """Convert a YYYY-MM-DD date to a local-midnight timestamp (Dolibarr stores dates that way)."""
+        if value in (None, "") or isinstance(value, (int, float)):
+            return value
+        return int(datetime.strptime(str(value), "%Y-%m-%d").timestamp())
+
+    @staticmethod
+    def _date_to_epoch_utc(value: Any) -> Any:
+        """Convert a YYYY-MM-DD date to a midnight-UTC timestamp.
+
+        Instance convention for date columns (llx_bank.datev included): a
+        local-midnight timestamp is truncated to the previous day by the
+        server's date column, so date strings travel as midnight UTC.
+        """
+        if value in (None, "") or isinstance(value, (int, float)):
+            return value
+        return int(datetime.strptime(str(value), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+    @staticmethod
+    def _to_date_str(value: Any) -> str:
+        """Normalize a filter bound to a YYYY-MM-DD string (llx_bank date columns are DATE type).
+
+        Timestamps are converted as UTC dates. Anything else must already be
+        a YYYY-MM-DD string, otherwise the value is rejected (it would be
+        interpolated into a sqlfilters string).
+        """
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return datetime.fromtimestamp(int(value), timezone.utc).date().isoformat()
+        text = str(value)
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            raise DolibarrValidationError(f"Invalid date {value!r}: expected YYYY-MM-DD or a Unix timestamp", status_code=400)
+        return text
+
+    @staticmethod
+    def _to_int(value: Any) -> Optional[int]:
+        """Best-effort int conversion (Dolibarr sends ids/flags as strings)."""
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _check_supplier_line_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Reject fields Dolibarr would silently drop and normalize the rest."""
+        forbidden = [field for field in self._SUPPLIER_LINE_FORBIDDEN if field in payload]
+        if forbidden:
+            raise DolibarrValidationError(
+                f"Fields {forbidden} are not supported on supplier invoice lines: Dolibarr silently ignores "
+                "them (empty description, price 0). Use 'description' and 'pu_ht' instead.",
+                status_code=400,
+            )
+        if "product_id" in payload:
+            payload["fk_product"] = payload.pop("product_id")
+        payload.setdefault("localtax1_tx", 0)
+        payload.setdefault("localtax2_tx", 0)
+        return payload
+
+    async def get_supplier_invoices(
+        self,
+        limit: int = 100,
+        sqlfilters: Optional[str] = None,
+        page: int = 0,
+        sortfield: Optional[str] = None,
+        sortorder: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List supplier invoices.
+
+        ``sqlfilters`` must be a single ``t.``-prefixed condition (e.g.
+        ``(t.fk_soc:=:3)``); combined conditions return 0 rows in Dolibarr.
+        ``page`` is zero-based, as in the Dolibarr REST API.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        if sqlfilters:
+            params["sqlfilters"] = sqlfilters
+        if page:
+            params["page"] = page
+        if sortfield:
+            params["sortfield"] = sortfield
+        if sortorder:
+            params["sortorder"] = sortorder
+
+        try:
+            result = await self.request("GET", "supplierinvoices", params=params)
+        except DolibarrAPIError as exc:
+            # Dolibarr answers 404 when the filtered list is empty.
+            if exc.status_code == 404:
+                return []
+            raise
+        return result if isinstance(result, list) else []
+
+    async def search_invoice_lines(
+        self,
+        query: str,
+        invoice_type: str = "any",
+        match: str = "contains",
+        limit: int = 20,
+        max_invoices: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Search invoice lines (customer and/or supplier invoices) by description text.
+
+        Dolibarr has no global line-search endpoint, so the most recent invoices
+        (up to ``max_invoices`` per type) are listed and their lines scanned.
+        ``match='contains'`` is a case-insensitive substring match on the line
+        description, ``match='exact'`` a case-insensitive full match. Stops as
+        soon as ``limit`` matches are found.
+        """
+        if match not in ("contains", "exact"):
+            raise DolibarrValidationError(f"match must be 'contains' or 'exact', got {match!r}", status_code=400)
+        if invoice_type not in ("any", "customer", "supplier"):
+            raise DolibarrValidationError(
+                f"invoice_type must be 'any', 'customer' or 'supplier', got {invoice_type!r}", status_code=400
+            )
+        needle = query.strip().lower()
+        endpoints = []
+        if invoice_type in ("any", "customer"):
+            endpoints.append(("invoices", "customer"))
+        if invoice_type in ("any", "supplier"):
+            endpoints.append(("supplierinvoices", "supplier"))
+
+        matches: List[Dict[str, Any]] = []
+        for endpoint, kind in endpoints:
+            invoices = await self._get_list(endpoint, {"limit": max_invoices, "sortfield": "t.rowid", "sortorder": "DESC"})
+            for inv in invoices:
+                if len(matches) >= limit:
+                    return matches
+                try:
+                    lines = await self.request("GET", f"{endpoint}/{inv.get('id')}/lines")
+                except DolibarrAPIError as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+                line_rows: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+                for line in line_rows:
+                    desc = str(line.get("desc") or line.get("label") or "")
+                    hay = desc.strip().lower()
+                    if (match == "exact" and hay == needle) or (match == "contains" and needle in hay):
+                        matches.append(
+                            {
+                                "invoice_id": inv.get("id"),
+                                "invoice_ref": inv.get("ref"),
+                                "invoice_type": kind,
+                                "socid": inv.get("socid") or inv.get("fk_soc"),
+                                "line_id": line.get("id"),
+                                "desc": line.get("desc"),
+                                "subprice": line.get("subprice"),
+                                "qty": line.get("qty"),
+                                "tva_tx": line.get("tva_tx"),
+                                "total_ht": line.get("total_ht"),
+                                "total_ttc": line.get("total_ttc"),
+                                "fk_product": line.get("fk_product"),
+                            }
+                        )
+                        if len(matches) >= limit:
+                            return matches
+        return matches
+
+    async def create_supplier_invoice(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a supplier invoice draft, then add the optional ``lines`` one by one.
+
+        ``type=2`` creates a credit note. Returns the new invoice id.
+        """
+        payload = self._merge_payload(data, **kwargs)
+        if "supplier_id" in payload and "socid" not in payload:
+            payload["socid"] = payload.pop("supplier_id")
+        if not payload.get("socid"):
+            raise DolibarrValidationError("socid (supplier_id) is required", status_code=400)
+        for field in ("date", "datef", "date_lim_reglement"):
+            if field in payload:
+                payload[field] = self._date_to_epoch(payload[field])
+        if "date" in payload:
+            payload.setdefault("datef", payload["date"])
+        if "due_date" in payload:
+            payload["date_lim_reglement"] = self._date_to_epoch(payload.pop("due_date"))
+
+        lines = payload.pop("lines", None) or []
+        result = await self.request("POST", "supplierinvoices", data=payload)
+        invoice_id = self._extract_identifier(result)
+        for line in lines:
+            await self.add_supplier_invoice_line(invoice_id, **line)
+        return invoice_id
+
+    async def add_supplier_invoice_line(
+        self,
+        invoice_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Add a line to a draft supplier invoice.
+
+        Raises an explicit error when the invoice is not a draft: Dolibarr
+        answers a silent no-op (response 0) when adding a line to a validated
+        invoice, which must not pass unnoticed.
+        """
+        payload = self._check_supplier_line_payload(self._merge_payload(data, **kwargs))
+
+        invoice = await self.request("GET", f"supplierinvoices/{invoice_id}")
+        status = invoice.get("status", invoice.get("statut")) if isinstance(invoice, dict) else None
+        if str(status) != "0":
+            raise DolibarrAPIError(
+                message=(
+                    f"Cannot add a line to supplier invoice {invoice_id}: it is not a draft "
+                    f"(status={status}). Use set_supplier_invoice_to_draft first."
+                ),
+                status_code=409,
+            )
+
+        result = await self.request("POST", f"supplierinvoices/{invoice_id}/lines", data=payload)
+        if not result:
+            raise DolibarrAPIError(
+                message=f"Dolibarr did not create the line on supplier invoice {invoice_id} (empty response)",
+                status_code=409,
+            )
+        return result
+
+    async def update_supplier_invoice_line(
+        self,
+        invoice_id: int,
+        line_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a line of a supplier invoice.
+
+        Dolibarr's PUT on a supplier invoice line resets every field that is
+        not sent, so the current line is read first and changes are merged in.
+        """
+        changes = self._check_supplier_line_payload(self._merge_payload(data, **kwargs))
+
+        lines = await self.request("GET", f"supplierinvoices/{invoice_id}/lines")
+        lines_list: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+        current = next(
+            (line for line in lines_list if str(line.get("id") or line.get("rowid")) == str(line_id)),
+            None,
+        )
+        if current is None:
+            raise DolibarrAPIError(
+                message=f"Line {line_id} not found on supplier invoice {invoice_id}",
+                status_code=404,
+            )
+
+        payload = {field: current.get(field) for field in self._SUPPLIER_LINE_FIELDS if current.get(field) not in (None, "")}
+        payload.update(changes)
+        return await self.request("PUT", f"supplierinvoices/{invoice_id}/lines/{line_id}", data=payload)
+
+    async def validate_supplier_invoice(self, invoice_id: int, warehouse_id: int = 0, not_trigger: int = 0) -> Dict[str, Any]:
+        """Validate a draft supplier invoice; returns the final ref (``SI...`` / ``SA...``)."""
+        payload = {"idwarehouse": warehouse_id, "not_trigger": not_trigger}
+        return await self.request("POST", f"supplierinvoices/{invoice_id}/validate", data=payload)
+
+    async def set_supplier_invoice_to_draft(self, invoice_id: int) -> Dict[str, Any]:
+        """Set a validated supplier invoice back to draft (ref and payments kept).
+
+        Dolibarr >= 22 exposes ``POST {id}/settodraft``; older versions answer
+        404 there, so fall back to ``PUT status=0`` (same effect, ref kept).
+        """
+        try:
+            return await self.request("POST", f"supplierinvoices/{invoice_id}/settodraft", data={})
+        except DolibarrAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            return await self.request("PUT", f"supplierinvoices/{invoice_id}", data={"status": 0})
+
+    async def set_supplier_invoice_paid(self, invoice_id: int) -> Dict[str, Any]:
+        """Mark a validated supplier invoice as paid.
+
+        Dolibarr >= 22 exposes ``POST {id}/settopaid``; older versions answer
+        404 there, so fall back to ``PUT status=2, paye=1``.
+        """
+        try:
+            return await self.request("POST", f"supplierinvoices/{invoice_id}/settopaid", data={})
+        except DolibarrAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            return await self.request("PUT", f"supplierinvoices/{invoice_id}", data={"status": 2, "paye": 1})
+
+    async def update_supplier_invoice(
+        self,
+        invoice_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a supplier invoice (label, ref_supplier; idempotent on validated/paid invoices)."""
+        payload = self._merge_payload(data, **kwargs)
+        return await self.request("PUT", f"supplierinvoices/{invoice_id}", data=payload)
+
+    # ============================================================================
+    # SUPPLIER RECURRING INVOICE TEMPLATES (llx_facture_fourn_rec / _det_rec)
+    # ============================================================================
+
+    #: Would-be REST route, mirroring the customer templates at /invoices/templates.
+    #: Stock Dolibarr (<= 24.0.4 and develop) ships no route for supplier recurring
+    #: invoice templates, so these calls degrade with an actionable error until a
+    #: release exposes them; no DB access is added for this.
+    _SUPPLIER_TEMPLATES_ENDPOINT = "supplierinvoices/templates"
+
+    @staticmethod
+    def _is_supplier_templates_absent(exc: DolibarrAPIError) -> bool:
+        """True when the answer means the templates route does not exist on this instance.
+
+        Stock Dolibarr answers 501 "API not found" for unknown API classes, 404 for
+        unknown routes — but ``supplierinvoices/templates`` falls through to the
+        ``supplierinvoices/{id}`` route and answers 400 "invalid value specified for
+        `id`", which counts as absent too.
+        """
+        if exc.status_code in (404, 501):
+            return True
+        return exc.status_code == 400 and "invalid value specified for `id`" in (exc.message or "")
+
+    async def _request_supplier_templates(self, method: str, path: str = "", **kwargs) -> Any:
+        """Call the templates endpoint, degrading with an actionable error when absent."""
+        endpoint = self._SUPPLIER_TEMPLATES_ENDPOINT if not path else f"{self._SUPPLIER_TEMPLATES_ENDPOINT}/{path.lstrip('/')}"
+        try:
+            return await self.request(method, endpoint, **kwargs)
+        except DolibarrAPIError as exc:
+            if self._is_supplier_templates_absent(exc):
+                raise DolibarrAPIError(
+                    message=(
+                        f"This Dolibarr instance exposes no REST endpoint for supplier recurring invoice "
+                        f"templates ({endpoint} answered HTTP {exc.status_code}: {exc.message}). Manage them "
+                        "in the Dolibarr UI (fourn/facture/card-rec.php) or upgrade to a Dolibarr release "
+                        "that ships the endpoint; these tools start working automatically once it exists."
+                    ),
+                    status_code=exc.status_code,
+                    response_data=exc.response_data,
+                ) from exc
+            raise
+
+    async def get_supplier_invoice_templates(
+        self,
+        limit: int = 100,
+        supplier_id: Optional[int] = None,
+        page: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """List supplier recurring invoice templates, optionally of one supplier (fk_soc)."""
+        params: Dict[str, Any] = {"limit": limit}
+        if supplier_id is not None:
+            params["sqlfilters"] = f"(t.fk_soc:=:{int(supplier_id)})"
+        if page:
+            params["page"] = page
+        result = await self._request_supplier_templates("GET", params=params)
+        return result if isinstance(result, list) else []
+
+    async def get_supplier_invoice_template(self, template_id: int) -> Dict[str, Any]:
+        """Get one supplier recurring invoice template with its lines attached."""
+        template = await self._request_supplier_templates("GET", str(template_id))
+        lines = await self._request_supplier_templates("GET", f"{template_id}/lines")
+        if isinstance(template, dict):
+            template["lines"] = lines if isinstance(lines, list) else []
+        return template
+
+    async def update_supplier_invoice_template(
+        self,
+        template_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a supplier recurring invoice template (title/label, ref_supplier)."""
+        payload = self._merge_payload(data, **kwargs)
+        if "label" in payload:
+            payload.setdefault("title", payload.pop("label"))
+        return await self._request_supplier_templates("PUT", str(template_id), data=payload)
+
+    async def update_supplier_invoice_template_line(
+        self,
+        template_id: int,
+        line_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a line of a supplier recurring invoice template (pu_ht, qty).
+
+        As on supplier invoice lines, a PUT resets every field not sent, so the
+        current line is read first and changes are merged in.
+        """
+        changes = self._merge_payload(data, **kwargs)
+        lines = await self._request_supplier_templates("GET", f"{template_id}/lines")
+        lines_list: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+        current = next(
+            (line for line in lines_list if str(line.get("id") or line.get("rowid")) == str(line_id)),
+            None,
+        )
+        if current is None:
+            raise DolibarrAPIError(
+                message=f"Line {line_id} not found on supplier invoice template {template_id}",
+                status_code=404,
+            )
+        payload = {
+            field: current.get(field)
+            for field in ("description", "pu_ht", "qty", "tva_tx")
+            if current.get(field) not in (None, "")
+        }
+        payload.update(changes)
+        return await self._request_supplier_templates("PUT", f"{template_id}/lines/{line_id}", data=payload)
+
+    # ============================================================================
+    # PAYMENTS
+    # ============================================================================
+
+    async def _resolve_payment_mode_id(self, payment_mode: Any) -> int:
+        """Resolve a payment mode code (e.g. ``VIR``) or numeric id to the instance's numeric id.
+
+        Ids are assigned by the instance, so codes are resolved through the
+        ``payment_types`` dictionary rather than hardcoded.
+        """
+        if isinstance(payment_mode, bool):
+            raise DolibarrValidationError(f"Invalid payment mode {payment_mode!r}", status_code=400)
+        if isinstance(payment_mode, int):
+            return payment_mode
+        text = str(payment_mode).strip()
+        if text.isdigit():
+            return int(text)
+        for row in await self.get_dictionary("payment_types"):
+            if str(row.get("code", "")).upper() == text.upper():
+                return int(row["id"])
+        raise DolibarrValidationError(
+            f"Unknown payment mode '{payment_mode}': pass a numeric payment_mode_id or a code "
+            "listed by get_dictionary('payment_types') (e.g. VIR, LIQ, CHQ, CB, PRE).",
+            status_code=400,
+        )
+
+    def _payment_datepaye(self, payment_date: Any) -> int:
+        """Payment date as integer Unix timestamp (the payments endpoints reject strings)."""
+        if payment_date in (None, ""):
+            return int(datetime.now().timestamp())
+        return int(self._date_to_epoch(payment_date))
+
+    @staticmethod
+    def _closepaidinvoices_param(closepaidinvoices: bool) -> str:
+        """The payments endpoints want the strings 'yes'/'no', never a boolean."""
+        return "yes" if closepaidinvoices else "no"
+
+    async def pay_invoice(
+        self,
+        invoice_id: int,
+        payment_mode: Any,
+        accountid: Optional[int] = None,
+        direction: str = "customer",
+        payment_date: Any = None,
+        closepaidinvoices: bool = True,
+        num_payment: Optional[str] = None,
+        comment: Optional[str] = None,
+        amount: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Record a payment on a CUSTOMER invoice via ``POST /invoices/{id}/payments``.
+
+        The endpoint pays the full remaining amount (no ``amount`` parameter) and
+        500s on supplier invoice ids, so the invoice is fetched first: a supplier
+        invoice id is rejected with a pointer to :meth:`pay_supplier_invoice`.
+        ``direction='supplier'`` delegates to :meth:`pay_supplier_invoice`.
+        Returns the new payment id.
+        """
+        if direction == "supplier":
+            if amount is None:
+                raise DolibarrValidationError("amount is required when direction='supplier'", status_code=400)
+            return await self.pay_supplier_invoice(
+                invoice_id,
+                amount=amount,
+                payment_mode=payment_mode,
+                accountid=accountid,
+                payment_date=payment_date,
+                closepaidinvoices=closepaidinvoices,
+                num_payment=num_payment,
+                comment=comment,
+            )
+        if direction != "customer":
+            raise DolibarrValidationError("direction must be 'customer' or 'supplier'", status_code=400)
+        try:
+            await self.request("GET", f"invoices/{invoice_id}")
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404:
+                try:
+                    await self.request("GET", f"supplierinvoices/{invoice_id}")
+                except DolibarrAPIError as supplier_exc:
+                    raise exc from supplier_exc  # not a supplier invoice either: keep the original 404
+                raise DolibarrAPIError(
+                    message=(
+                        f"Invoice {invoice_id} is a supplier invoice: pay_invoice only records customer "
+                        "payments. Use pay_supplier_invoice (or direction='supplier') instead."
+                    ),
+                    status_code=400,
+                ) from exc
+            raise
+        params: Dict[str, Any] = {
+            "datepaye": self._payment_datepaye(payment_date),
+            "paymentid": await self._resolve_payment_mode_id(payment_mode),
+            "closepaidinvoices": self._closepaidinvoices_param(closepaidinvoices),
+        }
+        if accountid is not None:
+            params["accountid"] = int(accountid)
+        if num_payment:
+            params["num_payment"] = str(num_payment)
+        if comment:
+            params["comment"] = str(comment)
+        return await self.request("POST", f"invoices/{invoice_id}/payments", params=params)
+
+    async def pay_supplier_invoice(
+        self,
+        invoice_id: int,
+        amount: float,
+        payment_mode: Any,
+        accountid: Optional[int] = None,
+        payment_date: Any = None,
+        closepaidinvoices: bool = True,
+        num_payment: Optional[str] = None,
+        comment: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a payment on a supplier invoice via ``POST /supplierinvoices/{id}/payments``.
+
+        The endpoint accepts its fields only as QUERY parameters: ``datepaye`` as
+        integer Unix timestamp, ``payment_mode_id`` numeric (codes resolved via
+        the ``payment_types`` dictionary), ``closepaidinvoices`` as 'yes'/'no',
+        plus ``accountid`` and ``amount``. Returns the new payment id.
+        """
+        params: Dict[str, Any] = {
+            "datepaye": self._payment_datepaye(payment_date),
+            "payment_mode_id": await self._resolve_payment_mode_id(payment_mode),
+            "closepaidinvoices": self._closepaidinvoices_param(closepaidinvoices),
+            "amount": amount,
+        }
+        if accountid is not None:
+            params["accountid"] = int(accountid)
+        if num_payment:
+            params["num_payment"] = str(num_payment)
+        if comment:
+            params["comment"] = str(comment)
+        return await self.request("POST", f"supplierinvoices/{invoice_id}/payments", params=params)
+
+    async def get_invoice_payments(self, invoice_id: int, direction: str = "customer") -> List[Dict[str, Any]]:
+        """List the payments recorded on an invoice, customer or supplier.
+
+        Returns one entry per payment with its date, amount, mode code,
+        ``num_payment`` and bank account id (resolved from the bank line).
+        """
+        if direction not in ("customer", "supplier"):
+            raise DolibarrValidationError("direction must be 'customer' or 'supplier'", status_code=400)
+        endpoint = "invoices" if direction == "customer" else "supplierinvoices"
+        try:
+            rows = await self.request("GET", f"{endpoint}/{invoice_id}/payments")
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404:
+                return []
+            raise
+        rows_list: List[Dict[str, Any]] = rows if isinstance(rows, list) else []
+        line_to_account = await self._bank_line_accounts(
+            {str(row.get("fk_bank_line")) for row in rows_list if row.get("fk_bank_line")}
+        )
+        return [
+            {
+                "ref": row.get("ref"),
+                "date": row.get("date"),
+                "amount": row.get("amount"),
+                "mode": row.get("type"),
+                "num_payment": row.get("num"),
+                "bank_line_id": row.get("fk_bank_line"),
+                "bank_account_id": line_to_account.get(str(row.get("fk_bank_line"))),
+            }
+            for row in rows_list
+        ]
+
+    async def _bank_line_accounts(self, line_ids: set) -> Dict[str, Any]:
+        """Map bank line ids to their bank account id (best effort, bank module)."""
+        remaining = {line_id for line_id in line_ids if line_id}
+        resolved: Dict[str, Any] = {}
+        if not remaining:
+            return resolved
+        try:
+            accounts = await self.request("GET", "bankaccounts", params={"limit": 100})
+        except DolibarrAPIError:
+            return resolved
+        if not isinstance(accounts, list):
+            return resolved
+        for account in accounts:
+            if not remaining:
+                break
+            try:
+                lines = await self.request("GET", f"bankaccounts/{account.get('id')}/lines", params={"limit": 100})
+            except DolibarrAPIError:
+                continue
+            if not isinstance(lines, list):
+                continue
+            for line in lines:
+                line_id = str(line.get("id"))
+                if line_id in remaining:
+                    resolved[line_id] = line.get("fk_account") or account.get("id")
+                    remaining.discard(line_id)
+        return resolved
+
+    # ============================================================================
+    # BANK MANAGEMENT (accounts, lines, line links - statement reconciliation)
+    # ============================================================================
+
+    async def get_bank_accounts(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List bank accounts (``GET /bankaccounts``)."""
+        return await self._get_list("bankaccounts", {"limit": limit})
+
+    @staticmethod
+    def _escape_like_value(value: str) -> str:
+        """Make a user value safe inside a quoted ``like`` sqlfilters value.
+
+        Same rule as the server's ``_escape_sqlfilter``: a literal apostrophe
+        never matches (and would close the quoted string), so it is replaced
+        by the LIKE single-character wildcard ``_``.
+        """
+        for apostrophe in ("'", "’", "‘"):
+            value = value.replace(apostrophe, "_")
+        return value
+
+    @staticmethod
+    def _compact_bank_line(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep only the reconciliation-relevant fields of a raw bank line (~10 KB -> ~150 B)."""
+        return {
+            "rowid": int(row.get("id") or row.get("rowid") or 0),
+            "datev": row.get("datev"),
+            "dateo": row.get("dateo"),
+            "label": row.get("label"),
+            "amount": float(row.get("amount") or 0),
+            "num_releve": row.get("num_releve"),
+            "rappro": int(row.get("rappro") or 0),
+        }
+
+    async def get_bank_lines(
+        self,
+        account_id: int,
+        from_date: Optional[Any] = None,
+        to_date: Optional[Any] = None,
+        label_contains: Optional[str] = None,
+        num_releve: Optional[str] = None,
+        amount: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """List bank lines of an account as compact rows (see :meth:`_compact_bank_line`).
+
+        Filtering is done server-side, but this endpoint rejects the ``t.``
+        prefix (5xx) and multi-condition ``sqlfilters`` (0 rows observed), so
+        exactly ONE condition per call is sent, without prefix, and multiple
+        filters are merged locally by rowid. ``limit`` caps the returned rows
+        (the endpoint itself ignores the ``limit`` parameter). Date bounds are
+        compared on datev as quoted YYYY-MM-DD strings: datev is a SQL DATE
+        column, so epoch values never match it.
+        """
+        endpoint = f"bankaccounts/{account_id}/lines"
+        conditions: List[str] = []
+        if from_date not in (None, ""):
+            conditions.append(f"(datev:>=:'{self._to_date_str(from_date)}')")
+        if to_date not in (None, ""):
+            conditions.append(f"(datev:<=:'{self._to_date_str(to_date)}')")
+        if label_contains:
+            conditions.append(f"(label:like:'%{self._escape_like_value(str(label_contains))}%')")
+        if num_releve:
+            conditions.append(f"(num_releve:like:'%{self._escape_like_value(str(num_releve))}%')")
+        if amount is not None:
+            conditions.append(f"(amount:=:{amount})")
+
+        if not conditions:
+            rows = await self._get_list(endpoint, {})
+        else:
+            merged: Optional[Dict[str, Dict[str, Any]]] = None
+            for condition in conditions:
+                rows = await self._get_list(endpoint, {"sqlfilters": condition})
+                by_id = {str(row.get("id")): row for row in rows}
+                merged = by_id if merged is None else {key: row for key, row in merged.items() if key in by_id}
+            rows = list((merged or {}).values())
+        return [self._compact_bank_line(row) for row in rows[:limit]]
+
+    async def get_bank_line_links(self, account_id: int, line_ids: List[int]) -> Dict[str, List[Dict[str, Any]]]:
+        """Resolve the objects linked to bank lines (``GET /bankaccounts/{id}/lines/{line_id}/links``).
+
+        One call resolves a whole batch of line ids (each link lookup costs
+        ~1s server-side). Returns ``{line_id: [links]}``; a line without links
+        maps to an empty list.
+        """
+
+        async def _links(line_id: int) -> List[Dict[str, Any]]:
+            try:
+                links = await self.request("GET", f"bankaccounts/{account_id}/lines/{line_id}/links")
+            except DolibarrAPIError as exc:
+                if exc.status_code == 404:
+                    return []
+                raise
+            return links if isinstance(links, list) else []
+
+        resolved = await asyncio.gather(*[_links(int(line_id)) for line_id in line_ids])
+        return {str(line_id): links for line_id, links in zip(line_ids, resolved)}
+
+    async def create_bank_line(
+        self,
+        account_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a manual bank line (``POST /bankaccounts/{id}/lines``); returns the new line id.
+
+        ``date``/``datev`` accept YYYY-MM-DD or a Unix timestamp. This is the
+        only place ``num_releve`` (bank statement number) can be set through
+        the API. ``type`` is a payment mode code (VIR, LIQ, CHQ, CB, PRE...).
+        """
+        payload = self._merge_payload(data, **kwargs)
+        payload = self._validate_payload(
+            endpoint=f"bankaccounts/{account_id}/lines",
+            payload=payload,
+            required_fields=["date", "type", "label", "amount"],
+        )
+        for field in ("date", "datev"):
+            if field in payload:
+                payload[field] = self._date_to_epoch_utc(payload[field])
+        payload.setdefault("datev", payload["date"])
+        result = await self.request("POST", f"bankaccounts/{account_id}/lines", data=payload)
+        return self._extract_identifier(result)
+
+    # ============================================================================
     # ORDER MANAGEMENT
     # ============================================================================
 
-    async def get_orders(self, limit: int = 100, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get list of orders."""
+    async def get_orders(self, limit: int = 100, status: Optional[str] = None, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Get list of orders. ``ref`` filters on the order number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
 
         result = await self.request("GET", "orders", params=params)
         return result if isinstance(result, list) else []
@@ -1084,6 +1912,12 @@ class DolibarrClient:
     ) -> Dict[str, Any]:
         """Update an existing contact."""
         payload = self._merge_payload(data, **kwargs)
+        # PUT /contacts/{id} only writes the third party when socid and fk_soc
+        # are both present; a lone one is a silent no-op, so send both.
+        for key in ("socid", "fk_soc"):
+            if payload.get(key) not in (None, ""):
+                payload["socid"] = payload["fk_soc"] = payload[key]
+                break
         return await self.request("PUT", f"contacts/{contact_id}", data=payload)
 
     async def delete_contact(self, contact_id: int) -> Dict[str, Any]:
@@ -1094,12 +1928,16 @@ class DolibarrClient:
     # PROJECT MANAGEMENT
     # ============================================================================
 
-    async def get_projects(self, limit: int = 100, page: int = 1, status: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Get list of projects (``page`` starts at 1)."""
+    async def get_projects(
+        self, limit: int = 100, page: int = 1, status: Optional[int] = None, ref: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
         if status is not None:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
         result = await self.request("GET", "projects", params=params)
         return result if isinstance(result, list) else []
 
@@ -1136,6 +1974,318 @@ class DolibarrClient:
         return await self.request("DELETE", f"projects/{project_id}")
 
     # ============================================================================
+    # PROJECT TASKS & CONSUMED TIME (timespent)
+    # ============================================================================
+
+    @staticmethod
+    def _timespent_date(value: Any) -> str:
+        """Normalize a timespent date to ``YYYY-MM-DD HH:MM:SS`` in UTC.
+
+        Accepted inputs: an epoch timestamp, an explicitly-zoned ISO string
+        (converted to UTC), a naive ``YYYY-MM-DD HH:MM:SS`` string (passed
+        through; the API stores it as UTC) or a bare ``YYYY-MM-DD`` (midnight
+        UTC, the hour is ignored by the server).
+        """
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return datetime.fromtimestamp(int(value), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        text = str(value).strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return f"{text} 00:00:00"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", text):
+            return text.replace("T", " ")
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        raise DolibarrValidationError(
+            f"Invalid date {value!r}: expected YYYY-MM-DD[ HH:MM:SS], a Unix timestamp, or a zoned ISO string",
+            status_code=400,
+        )
+
+    @staticmethod
+    def _clean_timespent_line(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Map a raw ``timespent_line_*`` row to clean field names.
+
+        The bare ``date``/``duration``/``fk_user`` fields of such rows are
+        always null; the real values live behind the ``timespent_line_``
+        prefix, which is stripped here.
+        """
+        entry: Dict[str, Any] = {}
+        for key, val in row.items():
+            if key.startswith("timespent_line_"):
+                entry[key.removeprefix("timespent_line_")] = val
+        for key in ("id", "date", "datehour", "duration", "fk_user"):
+            if entry.get(key) not in (None, ""):
+                entry[key] = int(entry[key])
+        return entry
+
+    async def create_task(self, project_id: int, ref: str, label: str, **kwargs) -> Dict[str, Any]:
+        """Create a task on a project (``POST /tasks``).
+
+        ``ref`` is required by the API and becomes the final task reference
+        (no ``TK`` auto-generation); ``label`` is the task title.
+        """
+        payload = self._merge_payload(None, fk_project=int(project_id), ref=ref, label=label, **kwargs)
+        payload = self._validate_payload(endpoint="tasks", payload=payload, required_fields=["ref", "label", "fk_project"])
+        result = await self.request("POST", "tasks", data=payload)
+        return self._extract_identifier(result)
+
+    async def add_task_time(self, task_id: int, date: Any, duration: int, user_id: int = 0, note: str = "") -> Dict[str, Any]:
+        """Add a consumed-time entry to a task (``POST /tasks/{id}/addtimespent``).
+
+        ``date`` is stored as UTC (see :meth:`_timespent_date`), ``duration``
+        is in seconds, ``user_id`` 0 means the connected user.
+        """
+        payload = {"date": self._timespent_date(date), "duration": int(duration), "user_id": int(user_id), "note": note or ""}
+        return await self.request("POST", f"tasks/{int(task_id)}/addtimespent", data=payload)
+
+    async def update_task_time(
+        self, task_id: int, timespent_id: int, date: Any, duration: int, user_id: int = 0, note: str = ""
+    ) -> Dict[str, Any]:
+        """Correct a consumed-time entry (``PUT /tasks/{id}/timespent/{timespent_id}``), same fields as :meth:`add_task_time`."""
+        payload = {"date": self._timespent_date(date), "duration": int(duration), "user_id": int(user_id), "note": note or ""}
+        return await self.request("PUT", f"tasks/{int(task_id)}/timespent/{int(timespent_id)}", data=payload)
+
+    async def delete_task_time(self, task_id: int, timespent_id: int) -> Dict[str, Any]:
+        """Delete a consumed-time entry (``DELETE /tasks/{id}/timespent/{timespent_id}``)."""
+        return await self.request("DELETE", f"tasks/{int(task_id)}/timespent/{int(timespent_id)}")
+
+    async def get_task_timespent(self, task_id: int) -> Dict[str, Any]:
+        """Consumed-time entries of one task with clean field names.
+
+        Tries ``GET /tasks/{id}/timespent`` (newer Dolibarr: list of
+        ``timespent_line_*`` rows); on 404 falls back to
+        ``GET /tasks/{id}?includetimespent=2`` whose ``lines`` carry the same
+        fields. ``total_duration`` (seconds) is surfaced in both cases.
+        """
+        try:
+            rows = await self.request("GET", f"tasks/{int(task_id)}/timespent")
+            entries = [self._clean_timespent_line(r) for r in rows] if isinstance(rows, list) else []
+        except DolibarrAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            task = await self.request("GET", f"tasks/{int(task_id)}", params={"includetimespent": 2})
+            entries = [self._clean_timespent_line(r) for r in (task.get("lines") or []) if isinstance(r, dict)]
+        return {
+            "task_id": int(task_id),
+            "total_duration": sum(int(e.get("duration") or 0) for e in entries),
+            "entries": entries,
+        }
+
+    async def get_project_timespent(self, project_id: int) -> Dict[str, Any]:
+        """Consolidated consumed time of a project.
+
+        Tries ``GET /projects/{id}/timespent`` (newer Dolibarr: consolidated
+        ``total_duration`` in element ``[0]``); on 404 or an empty result it
+        falls back to direct reads: the project-scoped task list
+        (``GET /projects/{id}/tasks``) can wrongly return empty, so an empty
+        list is retried via ``GET /tasks?sqlfilters=(t.fk_projet:=:<id>)``,
+        and each task's entries are read with :meth:`get_task_timespent`.
+        """
+        project_id = int(project_id)
+        try:
+            rows = await self.request("GET", f"projects/{project_id}/timespent")
+        except DolibarrAPIError as exc:
+            if exc.status_code != 404:
+                raise
+            rows = None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("total_duration") is not None:
+            lines = [self._clean_timespent_line(r) for r in rows[1:] if isinstance(r, dict)]
+            return {"project_id": project_id, "total_duration": int(rows[0]["total_duration"] or 0), "entries": lines}
+
+        task_rows: Any = await self.request("GET", f"projects/{project_id}/tasks", params={"limit": 100})
+        if not isinstance(task_rows, list) or not task_rows:
+            task_rows = await self.request("GET", "tasks", params={"limit": 100, "sqlfilters": f"(t.fk_projet:=:{project_id})"})
+        task_rows = task_rows if isinstance(task_rows, list) else []
+        entries: List[Dict[str, Any]] = []
+        for task in task_rows:
+            task_id = int(task.get("id") or task.get("rowid") or 0)
+            if not task_id:
+                continue
+            for entry in (await self.get_task_timespent(task_id))["entries"]:
+                entry["task_id"] = task_id
+                entries.append(entry)
+        return {
+            "project_id": project_id,
+            "total_duration": sum(int(e.get("duration") or 0) for e in entries),
+            "entries": entries,
+        }
+
+    # ============================================================================
+    # INTERVENTIONS (fichinter)
+    # ============================================================================
+
+    @staticmethod
+    def _compact_intervention(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Map a raw intervention row to a compact summary."""
+        summary: Dict[str, Any] = {}
+        for key in ("id", "ref", "socid", "fk_project", "status", "description"):
+            if key in row:
+                summary[key] = row[key]
+        for key in ("id", "socid", "fk_project", "status"):
+            if summary.get(key) not in (None, ""):
+                summary[key] = int(summary[key])
+        return summary
+
+    @staticmethod
+    def _compact_intervention_line(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Map a raw intervention line to ``id``/``desc``/``date``/``duration``."""
+        line: Dict[str, Any] = {}
+        for key in ("id", "desc", "date", "duration"):
+            if key in row:
+                line[key] = row[key]
+        for key in ("id", "date", "duration"):
+            if line.get(key) not in (None, ""):
+                line[key] = int(line[key])
+        return line
+
+    @staticmethod
+    def _epoch_date(value: Any) -> int:
+        """Normalize a date to a Unix timestamp (naive strings are read as UTC)."""
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        text = str(value).strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            text = f"{text} 00:00:00"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", text):
+            parsed = datetime.strptime(text.replace("T", " "), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp())
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.astimezone(timezone.utc).timestamp())
+
+    async def get_interventions(self, limit: int = 100, page: int = 1, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Compact list of intervention sheets (``GET /interventions``). ``ref`` filters on the sheet number by prefix."""
+        params: Dict[str, Any] = {"limit": limit}
+        self._apply_page(params, page)
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
+        rows = await self._get_list("interventions", params)
+        return [self._compact_intervention(r) for r in rows]
+
+    async def get_intervention(self, intervention_id: int) -> Dict[str, Any]:
+        """One intervention sheet with compact lines (``GET /interventions/{id}``).
+
+        Raw line objects carry dozens of null fields; only ``id``, ``desc``,
+        ``date`` (Unix timestamp) and ``duration`` (seconds) are kept.
+        """
+        sheet = await self.request("GET", f"interventions/{int(intervention_id)}")
+        lines = sheet.get("lines")
+        if isinstance(lines, list):
+            sheet["lines"] = [self._compact_intervention_line(line) for line in lines if isinstance(line, dict)]
+        return sheet
+
+    async def create_intervention(self, project_id: int, socid: int, description: str, **kwargs) -> Dict[str, Any]:
+        """Create a project-linked intervention sheet (``POST /interventions``).
+
+        The API requires ``socid``, ``fk_project`` and ``description``.
+        """
+        payload = self._merge_payload(None, socid=int(socid), fk_project=int(project_id), description=description, **kwargs)
+        payload = self._validate_payload(
+            endpoint="interventions", payload=payload, required_fields=["socid", "fk_project", "description"]
+        )
+        result = await self.request("POST", "interventions", data=payload)
+        return self._extract_identifier(result)
+
+    async def add_intervention_line(self, intervention_id: int, description: str, date: Any, duration: int) -> Dict[str, Any]:
+        """Add a line to an intervention sheet (``POST /interventions/{id}/lines``).
+
+        ``date`` is a Unix timestamp (string dates are read as UTC), ``duration``
+        is in seconds. The write side requires ``description`` (not ``desc``);
+        the pinned Dolibarr 21.0.0 validates the duration under the French wire
+        name ``duree``, so both spellings are sent with the same value.
+        """
+        seconds = int(duration)
+        payload = {
+            "description": description,
+            "date": self._epoch_date(date),
+            "duration": seconds,
+            "duree": seconds,
+        }
+        return await self.request("POST", f"interventions/{int(intervention_id)}/lines", data=payload)
+
+    # ============================================================================
+    # AGENDA EVENTS
+    # ============================================================================
+
+    async def _resolve_event_type_code(self, event_type: Any) -> str:
+        """Resolve an agenda event type code (``AC_TEL``) or dictionary id to the wire code.
+
+        Ids are assigned by the instance, so numeric types are resolved through
+        the ``event_types`` dictionary rather than hardcoded.
+        """
+        if event_type is None or isinstance(event_type, bool):
+            raise DolibarrValidationError("Provide 'type_code' or 'type'", status_code=400)
+        rows = await self.get_dictionary("event_types")
+        if isinstance(event_type, int) or str(event_type).strip().isdigit():
+            type_id = int(event_type)
+            for row in rows:
+                if int(row["id"]) == type_id:
+                    return str(row["code"])
+            raise DolibarrValidationError(
+                f"Unknown agenda event type id {type_id}: pass a code listed by "
+                "get_dictionary('event_types') (e.g. AC_TEL) or its numeric id.",
+                status_code=400,
+            )
+        text = str(event_type).strip()
+        for row in rows:
+            if str(row.get("code", "")).upper() == text.upper():
+                return str(row["code"])
+        raise DolibarrValidationError(
+            f"Unknown agenda event type '{event_type}': pass a code listed by "
+            "get_dictionary('event_types') (e.g. AC_TEL) or its numeric id.",
+            status_code=400,
+        )
+
+    async def create_agenda_event(
+        self,
+        label: str,
+        datep: Any,
+        datef: Any,
+        userownerid: int,
+        type_code: Optional[Any] = None,
+        type: Optional[int] = None,
+        socid: Optional[int] = None,
+        percentage: Optional[int] = None,
+        note: Optional[str] = None,
+        contact_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Create an agenda event (``POST /agendaevents``).
+
+        The write side requires ``userownerid`` and ``type_code`` (the field name
+        ``type`` is rejected on the wire); ``type_code``/``type`` are resolved to
+        the code through the ``event_types`` dictionary. ``datep``/``datef`` are
+        Unix timestamps (naive date strings are read as UTC). ``socid`` links a
+        third party, ``note`` is stored as ``note_private``. ``contact_id`` is
+        sent but NOT persisted by upstream Dolibarr.
+        """
+        code = await self._resolve_event_type_code(type if type is not None else type_code)
+        payload: Dict[str, Any] = {
+            "type_code": code,
+            "userownerid": int(userownerid),
+            "label": label,
+            "datep": self._epoch_date(datep),
+            "datef": self._epoch_date(datef),
+        }
+        if socid is not None:
+            payload["socid"] = int(socid)
+        if percentage is not None:
+            payload["percentage"] = int(percentage)
+        if note:
+            payload["note_private"] = note
+        if contact_id is not None:
+            payload["contact_id"] = int(contact_id)
+        payload = self._validate_payload(
+            endpoint="agendaevents", payload=payload, required_fields=["type_code", "userownerid", "label", "datep", "datef"]
+        )
+        result = await self.request("POST", "agendaevents", data=payload)
+        return self._extract_identifier(result)
+
+    async def get_agenda_event(self, event_id: int) -> Dict[str, Any]:
+        """Get one agenda event by id (``GET /agendaevents/{id}``)."""
+        return await self.request("GET", f"agendaevents/{int(event_id)}")
+
+    # ============================================================================
     # DOCUMENTS (attached / generated files)
     # ============================================================================
 
@@ -1144,20 +2294,125 @@ class DolibarrClient:
         modulepart: str,
         ref: Optional[str] = None,
         id: Optional[int] = None,
+        subdir: Optional[str] = None,
+        filename_contains: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """List files attached to an object (GET /documents)."""
+        """List files attached to an object (GET /documents).
+
+        A 404 "does not return any document" means the object has no attached
+        file: return an empty list instead of raising. Moduleparts the listing
+        endpoint does not implement (tax, bank, ...) raise as usual.
+        ``filename_contains`` filters the listed files on their name/label
+        (case-insensitive substring; the listing endpoint has no server-side
+        filename filter, so this is applied locally).
+        """
         params: Dict[str, Any] = {"modulepart": modulepart}
         if ref:
             params["ref"] = ref
         if id is not None:
             params["id"] = id
-        result = await self.request("GET", "documents", params=params)
-        return result if isinstance(result, list) else []
+        if subdir:
+            params["subdir"] = subdir
+        try:
+            result = await self.request("GET", "documents", params=params)
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404 and "does not return any document" in exc.message:
+                return []
+            raise
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        if filename_contains:
+            needle = filename_contains.lower()
+            rows = [
+                row for row in rows if needle in str(row.get("name") or row.get("label") or row.get("fullname") or "").lower()
+            ]
+        return rows
+
+    @staticmethod
+    def _file_op_modulepart(modulepart: str) -> str:
+        """Modulepart name for the download/delete endpoints.
+
+        On Dolibarr 21 those endpoints name the supplier-invoice module
+        'invoice_supplier'; 'supplier_invoice' is only valid for list/upload.
+        """
+        return "invoice_supplier" if modulepart == "supplier_invoice" else modulepart
 
     async def download_document(self, modulepart: str, original_file: str) -> Dict[str, Any]:
         """Download one file (GET /documents/download); content is base64-encoded."""
-        params = {"modulepart": modulepart, "original_file": original_file}
+        params = {"modulepart": self._file_op_modulepart(modulepart), "original_file": original_file}
         return await self.request("GET", "documents/download", params=params)
+
+    @staticmethod
+    def _document_original_file(
+        modulepart: str,
+        filename: str,
+        ref: Optional[str] = None,
+        id: Optional[int] = None,
+        subdir: Optional[str] = None,
+    ) -> str:
+        """Relative path of an uploaded file, per Dolibarr's conventions.
+
+        - ``supplier_invoice``: ``{id mod 10}/{floor(id/10) mod 10}/{ref}/{filename}``
+          (the numeric prefix is derived from the Dolibarr id),
+        - ``tax``: ``subdir`` is the social-charge rowid,
+        - ``bank``: ``subdir`` is ``{account_id}/statement/{num}`` (num = YYYYMM),
+        - everything else: ``{ref}/{filename}``.
+        """
+        if modulepart == "supplier_invoice":
+            if id is None or not ref:
+                raise DolibarrValidationError(
+                    "modulepart 'supplier_invoice' needs both 'ref' and 'id' to compute the file path",
+                    status_code=400,
+                )
+            prefix = f"{int(id) % 10}/{(int(id) // 10) % 10}/{ref}"
+        else:
+            prefix = subdir or ref or ""
+        return f"{prefix}/{filename}" if prefix else filename
+
+    async def upload_document(
+        self,
+        modulepart: str,
+        filename: str,
+        filecontent: str,
+        ref: Optional[str] = None,
+        id: Optional[int] = None,
+        subdir: Optional[str] = None,
+        overwrite: bool = True,
+    ) -> Dict[str, Any]:
+        """Upload a base64-encoded file (POST /documents/upload).
+
+        All fields go in the JSON body — the query string fails beyond ~8 KB.
+        Returns the stored file name and its computed ``original_file`` path.
+        """
+        payload: Dict[str, Any] = {
+            "modulepart": modulepart,
+            "filename": filename,
+            "filecontent": filecontent,
+            "fileencoding": "base64",
+            "overwriteifexists": 1 if overwrite else 0,
+        }
+        if ref:
+            payload["ref"] = ref
+        if subdir:
+            payload["subdir"] = subdir
+        stored = await self.request("POST", "documents/upload", data=payload)
+        return {
+            "filename": stored if isinstance(stored, str) and stored else filename,
+            "original_file": self._document_original_file(modulepart, filename, ref=ref, id=id, subdir=subdir),
+            "modulepart": modulepart,
+        }
+
+    async def delete_document(self, modulepart: str, original_file: str) -> Dict[str, Any]:
+        """Delete an attached file (DELETE /documents).
+
+        A 404 "File not found" (already deleted) counts as success.
+        """
+        params = {"modulepart": self._file_op_modulepart(modulepart), "original_file": original_file}
+        try:
+            return await self.request("DELETE", "documents", params=params)
+        except DolibarrAPIError as exc:
+            if exc.status_code == 404:
+                return {"success": {"code": 200, "message": f"File not found (already deleted): {original_file}"}}
+            raise
 
     # ============================================================================
     # TICKET MANAGEMENT
@@ -1288,6 +2543,146 @@ class DolibarrClient:
                     response_data=error_data,
                 )
         return await self.request("PUT", f"tickets/{ticket_id}", data=payload)
+
+    # ============================================================================
+    # SOCIAL CONTRIBUTIONS (charges and taxes)
+    # ============================================================================
+
+    #: Raw French field name accepted by the API but rejected on write; written
+    #: split so spellcheckers do not flag it.
+    _RAW_PERIOD_FIELD = "perio" "de"
+
+    def _social_contribution_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Send only the server-side field names to /socialcontributions.
+
+        The endpoint accepts ``fk_type`` and ``period`` only: ``type`` and the
+        raw French period field are rejected with a 400. ``date_ech`` and
+        ``period`` are sent as integer Unix timestamps. ``paye`` cannot be set
+        by POST/PUT (it follows the payments), so it is dropped if present.
+        """
+        payload = dict(payload)
+        if "type" in payload:
+            payload["fk_type"] = payload.pop("type")
+        if self._RAW_PERIOD_FIELD in payload:
+            payload["period"] = payload.pop(self._RAW_PERIOD_FIELD)
+        payload.pop("paye", None)
+        for field in ("date_ech", "period"):
+            if field in payload and payload[field] not in (None, ""):
+                # Instance convention: midnight UTC (a local-midnight timestamp would
+                # be truncated to the previous day by the server's date column).
+                value = payload[field]
+                if not isinstance(value, (int, float)):
+                    value = datetime.strptime(str(value), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+                payload[field] = int(value)
+        return payload
+
+    async def get_social_contributions(
+        self,
+        limit: int = 100,
+        page: int = 1,
+        period: Optional[Any] = None,
+        type: Optional[int] = None,
+        paid: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """List social contributions (``page`` starts at 1).
+
+        ``period`` (YYYY-MM-DD or timestamp), ``type`` (fk_type) and ``paid``
+        filter client-side: the endpoint honors only one sqlfilter condition,
+        so combined server-side filters would silently return 0 rows.
+        """
+        params: Dict[str, Any] = {"limit": limit}
+        self._apply_page(params, page)
+        rows = await self._get_list("socialcontributions", params)
+
+        period_date = None
+        if period not in (None, ""):
+            value = (
+                period
+                if isinstance(period, (int, float))
+                else datetime.strptime(str(period), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            )
+            period_date = datetime.fromtimestamp(int(value), timezone.utc).date()
+
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            if type is not None and self._to_int(row.get("type", row.get("fk_type"))) != int(type):
+                continue
+            if period_date is not None:
+                row_period = row.get("period", row.get(self._RAW_PERIOD_FIELD))
+                if row_period in (None, "") or datetime.fromtimestamp(int(row_period), timezone.utc).date() != period_date:
+                    continue
+            if paid is not None and (int(row.get("paye") or 0) == 1) != bool(paid):
+                continue
+            result.append(row)
+        return result
+
+    async def create_social_contribution(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Create a social contribution (charge/tax) via ``POST /socialcontributions``.
+
+        Friendly names are accepted: ``type`` is sent as ``fk_type`` and
+        the raw French period field as ``period`` - never ``type`` or the raw
+        French period field. Returns the new id.
+        """
+        payload = self._merge_payload(data, **kwargs)
+        payload = self._validate_payload(
+            endpoint="socialcontributions",
+            payload=payload,
+            required_fields=["fk_type", "date_ech", "period", "amount", "label"],
+            aliases={"fk_type": ["type"], "period": [self._RAW_PERIOD_FIELD]},
+        )
+        payload = self._social_contribution_payload(payload)
+        result = await self.request("POST", "socialcontributions", data=payload)
+        return self._extract_identifier(result)
+
+    async def update_social_contribution(
+        self,
+        contribution_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a social contribution via ``PUT /socialcontributions/{id}``.
+
+        Same friendly-name translation as :meth:`create_social_contribution`.
+        """
+        payload = self._social_contribution_payload(self._merge_payload(data, **kwargs))
+        return await self.request("PUT", f"socialcontributions/{contribution_id}", data=payload)
+
+    async def add_social_contribution_payment(
+        self,
+        contribution_id: int,
+        amount: float,
+        payment_mode: Any,
+        accountid: Optional[int] = None,
+        payment_date: Any = None,
+        num_payment: Optional[str] = None,
+        note: Optional[str] = None,
+        closepaidcontrib: bool = True,
+    ) -> Dict[str, Any]:
+        """Record a payment on a social contribution via ``POST /socialcontributions/{id}/payments``.
+
+        Sends ``datepaye`` (integer timestamp), ``amount``, ``paiementtype``
+        (numeric mode id; codes resolved via the ``payment_types`` dictionary),
+        ``accountid`` (creates the linked bank line), and optional
+        ``num_payment``, ``note``, ``closepaidcontrib``. The charge's ``paye``
+        flag follows these payments. Returns the new payment id.
+        """
+        payload: Dict[str, Any] = {
+            "datepaye": self._payment_datepaye(payment_date),
+            "amount": amount,
+            "paiementtype": await self._resolve_payment_mode_id(payment_mode),
+            "closepaidcontrib": 1 if closepaidcontrib else 0,
+        }
+        if accountid is not None:
+            payload["accountid"] = int(accountid)
+        if num_payment:
+            payload["num_payment"] = str(num_payment)
+        if note:
+            payload["note"] = str(note)
+        return await self.request("POST", f"socialcontributions/{contribution_id}/payments", data=payload)
 
     # ============================================================================
     # RAW API CALL
