@@ -11,6 +11,8 @@ from unittest.mock import patch
 sys.path.insert(0, "src")
 from dolibarr_mcp.config import Config  # noqa: E402
 
+TEST_HTTP_TOKEN = "test_token"  # nosec B105 B106 -- test fixture, not a real credential
+
 
 class TestConfig:
     """Test configuration loading and validation."""
@@ -24,6 +26,7 @@ class TestConfig:
                 dolibarr_url=os.getenv("DOLIBARR_URL"),
                 dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
                 log_level=os.getenv("LOG_LEVEL"),
+                mcp_http_token=TEST_HTTP_TOKEN,
             )
             assert config.dolibarr_url == "https://test.dolibarr.com/api/index.php"
             assert config.dolibarr_api_key == "test_key_123"
@@ -32,13 +35,18 @@ class TestConfig:
     def test_config_defaults(self):
         """Test configuration defaults when env vars not set."""
         with patch.dict(os.environ, {}, clear=True):
-            config = Config()
+            config = Config(mcp_http_token=TEST_HTTP_TOKEN)
             assert config.log_level == "INFO"  # Default log level
+            assert config.mcp_auth_mode == "token"  # OAuth is opt-in
 
     def test_config_url_normalization(self):
         """Test URL normalization (adding API path)."""
         with patch.dict(os.environ, {"DOLIBARR_URL": "https://test.dolibarr.com/", "DOLIBARR_API_KEY": "test_key"}):
-            config = Config(dolibarr_url=os.getenv("DOLIBARR_URL"), dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"))
+            config = Config(
+                dolibarr_url=os.getenv("DOLIBARR_URL"),
+                dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
+                mcp_http_token=TEST_HTTP_TOKEN,
+            )
             # Should add /api/index.php
             assert config.dolibarr_url == "https://test.dolibarr.com/api/index.php"
             assert not config.dolibarr_url.endswith("//")
@@ -61,6 +69,7 @@ class TestConfig:
                 dolibarr_url=os.getenv("DOLIBARR_URL"),
                 dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
                 log_level=os.getenv("LOG_LEVEL"),
+                mcp_http_token=TEST_HTTP_TOKEN,
             )
             assert config.dolibarr_url == "https://env.dolibarr.com/api/index.php"
             assert config.dolibarr_api_key == "env_key_456"
@@ -69,7 +78,11 @@ class TestConfig:
     def test_config_precedence(self):
         """Test that environment variables take precedence over defaults."""
         with patch.dict(os.environ, {"DOLIBARR_URL": "https://env.dolibarr.com", "DOLIBARR_API_KEY": "env_key"}):
-            config = Config(dolibarr_url=os.getenv("DOLIBARR_URL"), dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"))
+            config = Config(
+                dolibarr_url=os.getenv("DOLIBARR_URL"),
+                dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
+                mcp_http_token=TEST_HTTP_TOKEN,
+            )
             assert config.dolibarr_url == "https://env.dolibarr.com/api/index.php"
             assert config.dolibarr_api_key == "env_key"
 
@@ -83,6 +96,7 @@ class TestConfig:
                     dolibarr_url=os.getenv("DOLIBARR_URL"),
                     dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
                     log_level=os.getenv("LOG_LEVEL"),
+                    mcp_http_token=TEST_HTTP_TOKEN,
                 )
                 assert config.log_level == level
 
@@ -90,11 +104,14 @@ class TestConfig:
         """Test invalid log level falls back to default."""
         with patch.dict(os.environ, {"DOLIBARR_URL": "https://test.com", "DOLIBARR_API_KEY": "key", "LOG_LEVEL": "INVALID"}):
             config = Config(
-                dolibarr_url=os.getenv("DOLIBARR_URL"), dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"), log_level="INVALID"
+                dolibarr_url=os.getenv("DOLIBARR_URL"),
+                dolibarr_api_key=os.getenv("DOLIBARR_API_KEY"),
+                log_level="INVALID",
+                mcp_http_token=TEST_HTTP_TOKEN,
             )
             assert config.log_level == "INFO"  # Should fall back to default
 
     def test_api_key_alias(self):
         """Test backward compatibility alias for api_key."""
-        config = Config(dolibarr_url="https://test.com", dolibarr_api_key="test_key")
+        config = Config(dolibarr_url="https://test.com", dolibarr_api_key="test_key", mcp_http_token=TEST_HTTP_TOKEN)
         assert config.api_key == "test_key"  # Should work via alias

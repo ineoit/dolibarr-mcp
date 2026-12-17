@@ -21,16 +21,18 @@ services:
       # Inside the container the listener must bind all interfaces;
       # exposure is restricted by the host port binding below.
       MCP_HTTP_HOST: 0.0.0.0
-      # Authentication (default): OAuth2 access tokens issued by the SmartAuth module
-      # on the Dolibarr instance, validated against the issuer JWKS. Every HTTP request
-      # must send "Authorization: Bearer <access_token>".
+      # Authentication (default): legacy static MCP_HTTP_TOKEN bearer.
+      # Set MCP_AUTH_MODE=oauth to enable OAuth2 access tokens issued by the SmartAuth
+      # module on the Dolibarr instance, validated against the issuer JWKS. Every HTTP
+      # request must then send "Authorization: Bearer <access_token>".
       # Modes are mutually exclusive: MCP_AUTH_MODE=oauth + MCP_HTTP_TOKEN, or
       # MCP_AUTH_MODE=token without MCP_HTTP_TOKEN, fail at startup.
-      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-oauth}
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-token}
       OAUTH_ISSUER: ${OAUTH_ISSUER:-}
       OAUTH_JWKS_URI: ${OAUTH_JWKS_URI:-}
-      # MANDATORY in OAuth mode (the server refuses to start without it).
-      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:?OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth)}
+      # MANDATORY in OAuth mode (the server refuses to start without it); the startup
+      # check in _build_http_app enforces this, so it is optional at interpolation time.
+      OAUTH_AUDIENCE: ${OAUTH_AUDIENCE:-}
       OAUTH_REQUIRED_SCOPES: ${OAUTH_REQUIRED_SCOPES:-}
       OAUTH_API_KEY_CACHE_TTL_SECONDS: ${OAUTH_API_KEY_CACHE_TTL_SECONDS:-300}
       OAUTH_ALLOW_SERVER_KEY_FALLBACK: ${OAUTH_ALLOW_SERVER_KEY_FALLBACK:-false}

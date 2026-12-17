@@ -95,7 +95,7 @@ so a local `.env` file will not be overwritten by `git pull` on your server.
 | `LOG_LEVEL`                          | Optional logging verbosity (`INFO`, `DEBUG`, `WARNING`, …).                                                                                |
 | `MCP_TRANSPORT`                      | Transport to use: `stdio` (default) or `http` for streamable HTTP.                                                                         |
 | `MCP_HTTP_HOST`                      | Host/interface to bind when using HTTP transport (default `127.0.0.1`).                                                                    |
-| `MCP_AUTH_MODE`                      | HTTP authentication mode: `oauth` (**default**, SmartAuth OAuth2 access tokens) or `token` (legacy static bearer).                         |
+| `MCP_AUTH_MODE`                      | HTTP authentication mode: `token` (**default**, legacy static bearer) or `oauth` (opt-in, SmartAuth OAuth2 access tokens).                 |
 | `OAUTH_ISSUER`                       | SmartAuth OAuth2 issuer. Empty = derived from `DOLIBARR_URL` (the Dolibarr root URL).                                                      |
 | `OAUTH_AUDIENCE`                     | Expected `aud` claim of access tokens (the OAuth `client_id` registered for the MCP server in SmartAuth admin). Empty = no audience check. |
 | `OAUTH_REQUIRED_SCOPES`              | Comma-separated scopes every access token must carry. Empty = none required.                                                               |
@@ -195,11 +195,12 @@ If you are using Docker, substitute the host port published by `docker-compose.y
 
 #### HTTP authentication (OAuth2 / SmartAuth)
 
-By default (`MCP_AUTH_MODE=oauth`) the HTTP listener authenticates clients with **OAuth2 access tokens
-issued by the SmartAuth module** on your Dolibarr instance
-([dolismartmaker/smartauth](https://github.com/dolismartmaker/smartauth)). Enable SmartAuth in Dolibarr,
-register an OAuth2 client for the MCP server (Setup → SmartAuth → OAuth2 clients), then obtain a token
-via authorization code + PKCE or client credentials and send it as `Authorization: Bearer <token>`.
+By default (`MCP_AUTH_MODE=token`) the HTTP listener authenticates clients with a **legacy static bearer
+token** (`MCP_HTTP_TOKEN`). To use **OAuth2 access tokens issued by the SmartAuth module** on your
+Dolibarr instance ([dolismartmaker/smartauth](https://github.com/dolismartmaker/smartauth)), set
+`MCP_AUTH_MODE=oauth`. Enable SmartAuth in Dolibarr, register an OAuth2 client for the MCP server (Setup
+→ SmartAuth → OAuth2 clients), then obtain a token via authorization code + PKCE or client credentials
+and send it as `Authorization: Bearer <token>`.
 
 The server validates each token offline against the issuer's JWKS (`<issuer>/.well-known/jwks.json`,
 derived from `DOLIBARR_URL` unless `OAUTH_ISSUER` is set): RS256 signature, `iss`, `exp`/`nbf`/`iat`,

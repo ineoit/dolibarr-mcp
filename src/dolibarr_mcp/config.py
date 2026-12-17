@@ -75,11 +75,11 @@ class Config(BaseSettings):
 
     mcp_auth_mode: str = Field(
         description=(
-            "Authentication mode for the HTTP listener: 'oauth' (default) validates "
-            "SmartAuth (Dolibarr module) OAuth2 access tokens; 'token' keeps the legacy "
-            "static MCP_HTTP_TOKEN bearer."
+            "Authentication mode for the HTTP listener: 'token' (default) keeps the legacy "
+            "static MCP_HTTP_TOKEN bearer; 'oauth' (opt-in) validates SmartAuth (Dolibarr "
+            "module) OAuth2 access tokens."
         ),
-        default="oauth",
+        default="token",
     )
 
     oauth_issuer: str = Field(
@@ -270,10 +270,10 @@ class Config(BaseSettings):
     @classmethod
     def validate_auth_mode(cls, v: str) -> str:
         """Validate the HTTP authentication mode."""
-        normalized = (v or "oauth").lower()
+        normalized = (v or "token").lower()
         if normalized not in {"oauth", "token"}:
-            print(f"⚠️ Invalid MCP_AUTH_MODE '{v}', defaulting to oauth", file=sys.stderr)
-            return "oauth"
+            print(f"⚠️ Invalid MCP_AUTH_MODE '{v}', defaulting to token", file=sys.stderr)
+            return "token"
         return normalized
 
     @property

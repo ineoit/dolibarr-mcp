@@ -16,6 +16,7 @@ from dolibarr_mcp.oauth import InvalidTokenError, SmartAuthTokenValidator
 
 ISSUER = "https://erp.example.com"
 KID = "test-key-1"
+TEST_HTTP_TOKEN = "s3cret"  # nosec B105 B106 -- test fixture, not a real credential
 
 
 def _b64url(data: bytes) -> str:
@@ -75,7 +76,12 @@ def _validator(rsa_key, jwks=None, **kw) -> SmartAuthTokenValidator:
 
 
 def _cfg(**kw):
-    base = {"dolibarr_url": "https://erp.example.com", "dolibarr_api_key": "k"}
+    base = {
+        "dolibarr_url": "https://erp.example.com",
+        "dolibarr_api_key": "k",
+        "mcp_auth_mode": "oauth",
+        "mcp_http_token": "",
+    }  # nosec B105 B106
     base.update(kw)
     return Config(**base)
 
@@ -83,7 +89,14 @@ def _cfg(**kw):
 # --- Config ---------------------------------------------------------------
 
 
-def test_oauth_is_the_default_auth_mode():
+def test_token_is_the_default_auth_mode():
+    cfg = Config(dolibarr_url="https://erp.example.com", dolibarr_api_key="k", mcp_http_token=TEST_HTTP_TOKEN)
+    assert cfg.mcp_auth_mode == "token"
+    assert cfg.effective_auth_mode == "token"
+    assert not cfg.oauth_enabled
+
+
+def test_oauth_is_opt_in():
     cfg = _cfg()
     assert cfg.mcp_auth_mode == "oauth"
     assert cfg.effective_auth_mode == "oauth"
@@ -91,6 +104,18 @@ def test_oauth_is_the_default_auth_mode():
     assert cfg.effective_oauth_jwks_uri == f"{ISSUER}/.well-known/jwks.json"
     assert cfg.oauth_enabled
     assert cfg.http_auth_active
+
+
+def test_oauth_not_active_without_explicit_opt_in(monkeypatch):
+    # Without MCP_AUTH_MODE=oauth, the default is token mode: OAuth is off even
+    # when an issuer is derivable from DOLIBARR_URL.
+    monkeypatch.delenv("MCP_HTTP_TOKEN", raising=False)
+    cfg = Config(dolibarr_url="https://erp.example.com", dolibarr_api_key="k", mcp_http_token=TEST_HTTP_TOKEN)
+    assert cfg.mcp_auth_mode == "token"
+    assert not cfg.oauth_enabled
+    # And token mode without a token is a configuration error (fail fast).
+    with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
+        Config(dolibarr_url="https://erp.example.com", dolibarr_api_key="k")
 
 
 def test_issuer_not_derived_from_placeholder_url():
@@ -110,12 +135,12 @@ def test_no_silent_fallback_to_token_when_issuer_underivable():
 def test_config_rejects_oauth_mode_with_http_token():
     # DECIDED (PR #30 review): MCP_AUTH_MODE=oauth and MCP_HTTP_TOKEN are mutually exclusive.
     with pytest.raises(ValueError, match="mutually exclusive"):
-        _cfg(mcp_http_token="s3cret")  # nosec B106  # mcp_auth_mode defaults to oauth
+        _cfg(mcp_auth_mode="oauth", mcp_http_token=TEST_HTTP_TOKEN)
 
 
 def test_config_rejects_token_mode_without_http_token():
     with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
-        _cfg(mcp_auth_mode="token", mcp_http_token="")  # nosec B106
+        _cfg(mcp_auth_mode="token", mcp_http_token="")  # nosec B105 B106
 
 
 def test_explicit_issuer_wins():
@@ -124,9 +149,9 @@ def test_explicit_issuer_wins():
     assert cfg.effective_oauth_jwks_uri == "https://sso.example.com/.well-known/jwks.json"
 
 
-def test_invalid_auth_mode_defaults_to_oauth():
-    cfg = _cfg(mcp_auth_mode="bogus")
-    assert cfg.mcp_auth_mode == "oauth"
+def test_invalid_auth_mode_defaults_to_token():
+    cfg = _cfg(mcp_auth_mode="bogus", mcp_http_token=TEST_HTTP_TOKEN)
+    assert cfg.mcp_auth_mode == "token"
 
 
 # --- Token validation ------------------------------------------------------
@@ -280,7 +305,7 @@ def patched_jwks(monkeypatch, rsa_key):
     return rsa_key
 
 
-def test_http_app_uses_oauth_by_default(patched_jwks):
+def test_http_app_uses_oauth_when_opted_in(patched_jwks):
     key = patched_jwks
     # Server-key fallback opted in: the per-user key cannot be resolved in this
     # test (no userinfo/bootstrap reachable), so forwarding needs the opt-in.
@@ -317,10 +342,10 @@ def test_protected_resource_metadata_uses_public_url(patched_jwks):
 
 
 def test_legacy_token_mode_still_works():
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token="s3cret"))  # nosec B106
+    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token=TEST_HTTP_TOKEN))
     with TestClient(app) as client:
         assert client.post("/mcp").status_code == 401
-        ok = client.post("/mcp", headers={"Authorization": "Bearer s3cret"})
+        ok = client.post("/mcp", headers={"Authorization": f"Bearer {TEST_HTTP_TOKEN}"})
         assert ok.status_code == 200
 
 
@@ -328,7 +353,7 @@ def test_legacy_token_mode_still_works():
 async def test_refuses_public_bind_without_any_auth():
     # token mode without MCP_HTTP_TOKEN is a configuration error (fail fast)
     with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
-        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")  # nosec B106
+        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")  # nosec B105 B106
     # oauth mode with no derivable issuer no longer falls back to a token
     with pytest.raises(RuntimeError):
         await srv._run_http_server(_cfg(dolibarr_url="https://your-dolibarr-instance.com/api/index.php", mcp_http_host="0.0.0.0"))
@@ -524,6 +549,8 @@ async def test_handle_call_tool_uses_oauth_api_key(monkeypatch):
 
     monkeypatch.setenv("DOLIBARR_URL", "https://erp.example.com")
     monkeypatch.setenv("DOLIBARR_API_KEY", "bootstrap-key")
+    monkeypatch.setenv("MCP_AUTH_MODE", "oauth")
+    monkeypatch.delenv("MCP_HTTP_TOKEN", raising=False)
     captured = {}
 
     class DummyClient:

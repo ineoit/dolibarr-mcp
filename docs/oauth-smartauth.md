@@ -1,6 +1,6 @@
 # OAuth2 with SmartAuth (HTTP transport)
 
-By default (`MCP_AUTH_MODE=oauth`) the HTTP listener authenticates clients with OAuth2 access tokens
+With `MCP_AUTH_MODE=oauth` (opt-in) the HTTP listener authenticates clients with OAuth2 access tokens
 issued by the [SmartAuth](https://github.com/dolismartmaker/smartauth) module (OAuth2/OIDC server) on
 your Dolibarr instance. This guide covers a production deployment behind a reverse proxy with three
 reusable hosts:
