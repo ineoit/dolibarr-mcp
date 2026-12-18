@@ -601,10 +601,16 @@ class DolibarrClient:
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
 
-    async def get_customers(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
-        """Get list of customers/third parties (``page`` starts at 1)."""
+    async def get_customers(self, limit: int = 100, page: int = 1, client: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get list of customers/third parties (``page`` starts at 1).
+
+        ``client`` optionally filters on the thirdparty type (``llx_societe.client``:
+        0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect).
+        """
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        if client is not None:
+            params["sqlfilters"] = f"(t.client:=:{int(client)})"
 
         result = await self.request("GET", "thirdparties", params=params)
         return result if isinstance(result, list) else []
@@ -1054,6 +1060,72 @@ class DolibarrClient:
             raise
         return result if isinstance(result, list) else []
 
+    async def search_invoice_lines(
+        self,
+        query: str,
+        invoice_type: str = "any",
+        match: str = "contains",
+        limit: int = 20,
+        max_invoices: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Search invoice lines (customer and/or supplier invoices) by description text.
+
+        Dolibarr has no global line-search endpoint, so the most recent invoices
+        (up to ``max_invoices`` per type) are listed and their lines scanned.
+        ``match='contains'`` is a case-insensitive substring match on the line
+        description, ``match='exact'`` a case-insensitive full match. Stops as
+        soon as ``limit`` matches are found.
+        """
+        if match not in ("contains", "exact"):
+            raise DolibarrValidationError(f"match must be 'contains' or 'exact', got {match!r}", status_code=400)
+        if invoice_type not in ("any", "customer", "supplier"):
+            raise DolibarrValidationError(
+                f"invoice_type must be 'any', 'customer' or 'supplier', got {invoice_type!r}", status_code=400
+            )
+        needle = query.strip().lower()
+        endpoints = []
+        if invoice_type in ("any", "customer"):
+            endpoints.append(("invoices", "customer"))
+        if invoice_type in ("any", "supplier"):
+            endpoints.append(("supplierinvoices", "supplier"))
+
+        matches: List[Dict[str, Any]] = []
+        for endpoint, kind in endpoints:
+            invoices = await self._get_list(endpoint, {"limit": max_invoices, "sortfield": "t.rowid", "sortorder": "DESC"})
+            for inv in invoices:
+                if len(matches) >= limit:
+                    return matches
+                try:
+                    lines = await self.request("GET", f"{endpoint}/{inv.get('id')}/lines")
+                except DolibarrAPIError as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+                line_rows: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+                for line in line_rows:
+                    desc = str(line.get("desc") or line.get("label") or "")
+                    hay = desc.strip().lower()
+                    if (match == "exact" and hay == needle) or (match == "contains" and needle in hay):
+                        matches.append(
+                            {
+                                "invoice_id": inv.get("id"),
+                                "invoice_ref": inv.get("ref"),
+                                "invoice_type": kind,
+                                "socid": inv.get("socid") or inv.get("fk_soc"),
+                                "line_id": line.get("id"),
+                                "desc": line.get("desc"),
+                                "subprice": line.get("subprice"),
+                                "qty": line.get("qty"),
+                                "tva_tx": line.get("tva_tx"),
+                                "total_ht": line.get("total_ht"),
+                                "total_ttc": line.get("total_ttc"),
+                                "fk_product": line.get("fk_product"),
+                            }
+                        )
+                        if len(matches) >= limit:
+                            return matches
+        return matches
+
     async def create_supplier_invoice(
         self,
         data: Optional[Dict[str, Any]] = None,
@@ -1186,6 +1258,115 @@ class DolibarrClient:
         """Update a supplier invoice (label, ref_supplier; idempotent on validated/paid invoices)."""
         payload = self._merge_payload(data, **kwargs)
         return await self.request("PUT", f"supplierinvoices/{invoice_id}", data=payload)
+
+    # ============================================================================
+    # SUPPLIER RECURRING INVOICE TEMPLATES (llx_facture_fourn_rec / _det_rec)
+    # ============================================================================
+
+    #: Would-be REST route, mirroring the customer templates at /invoices/templates.
+    #: Stock Dolibarr (<= 24.0.4 and develop) ships no route for supplier recurring
+    #: invoice templates, so these calls degrade with an actionable error until a
+    #: release exposes them; no DB access is added for this.
+    _SUPPLIER_TEMPLATES_ENDPOINT = "supplierinvoices/templates"
+
+    @staticmethod
+    def _is_supplier_templates_absent(exc: DolibarrAPIError) -> bool:
+        """True when the answer means the templates route does not exist on this instance.
+
+        Stock Dolibarr answers 501 "API not found" for unknown API classes, 404 for
+        unknown routes — but ``supplierinvoices/templates`` falls through to the
+        ``supplierinvoices/{id}`` route and answers 400 "invalid value specified for
+        `id`", which counts as absent too.
+        """
+        if exc.status_code in (404, 501):
+            return True
+        return exc.status_code == 400 and "invalid value specified for `id`" in (exc.message or "")
+
+    async def _request_supplier_templates(self, method: str, path: str = "", **kwargs) -> Any:
+        """Call the templates endpoint, degrading with an actionable error when absent."""
+        endpoint = self._SUPPLIER_TEMPLATES_ENDPOINT if not path else f"{self._SUPPLIER_TEMPLATES_ENDPOINT}/{path.lstrip('/')}"
+        try:
+            return await self.request(method, endpoint, **kwargs)
+        except DolibarrAPIError as exc:
+            if self._is_supplier_templates_absent(exc):
+                raise DolibarrAPIError(
+                    message=(
+                        f"This Dolibarr instance exposes no REST endpoint for supplier recurring invoice "
+                        f"templates ({endpoint} answered HTTP {exc.status_code}: {exc.message}). Manage them "
+                        "in the Dolibarr UI (fourn/facture/card-rec.php) or upgrade to a Dolibarr release "
+                        "that ships the endpoint; these tools start working automatically once it exists."
+                    ),
+                    status_code=exc.status_code,
+                    response_data=exc.response_data,
+                ) from exc
+            raise
+
+    async def get_supplier_invoice_templates(
+        self,
+        limit: int = 100,
+        supplier_id: Optional[int] = None,
+        page: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """List supplier recurring invoice templates, optionally of one supplier (fk_soc)."""
+        params: Dict[str, Any] = {"limit": limit}
+        if supplier_id is not None:
+            params["sqlfilters"] = f"(t.fk_soc:=:{int(supplier_id)})"
+        if page:
+            params["page"] = page
+        result = await self._request_supplier_templates("GET", params=params)
+        return result if isinstance(result, list) else []
+
+    async def get_supplier_invoice_template(self, template_id: int) -> Dict[str, Any]:
+        """Get one supplier recurring invoice template with its lines attached."""
+        template = await self._request_supplier_templates("GET", str(template_id))
+        lines = await self._request_supplier_templates("GET", f"{template_id}/lines")
+        if isinstance(template, dict):
+            template["lines"] = lines if isinstance(lines, list) else []
+        return template
+
+    async def update_supplier_invoice_template(
+        self,
+        template_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a supplier recurring invoice template (title/label, ref_supplier)."""
+        payload = self._merge_payload(data, **kwargs)
+        if "label" in payload:
+            payload.setdefault("title", payload.pop("label"))
+        return await self._request_supplier_templates("PUT", str(template_id), data=payload)
+
+    async def update_supplier_invoice_template_line(
+        self,
+        template_id: int,
+        line_id: int,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Update a line of a supplier recurring invoice template (pu_ht, qty).
+
+        As on supplier invoice lines, a PUT resets every field not sent, so the
+        current line is read first and changes are merged in.
+        """
+        changes = self._merge_payload(data, **kwargs)
+        lines = await self._request_supplier_templates("GET", f"{template_id}/lines")
+        lines_list: List[Dict[str, Any]] = lines if isinstance(lines, list) else []
+        current = next(
+            (line for line in lines_list if str(line.get("id") or line.get("rowid")) == str(line_id)),
+            None,
+        )
+        if current is None:
+            raise DolibarrAPIError(
+                message=f"Line {line_id} not found on supplier invoice template {template_id}",
+                status_code=404,
+            )
+        payload = {
+            field: current.get(field)
+            for field in ("description", "pu_ht", "qty", "tva_tx")
+            if current.get(field) not in (None, "")
+        }
+        payload.update(changes)
+        return await self._request_supplier_templates("PUT", f"{template_id}/lines/{line_id}", data=payload)
 
     # ============================================================================
     # PAYMENTS
@@ -1506,11 +1687,13 @@ class DolibarrClient:
     # ORDER MANAGEMENT
     # ============================================================================
 
-    async def get_orders(self, limit: int = 100, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get list of orders."""
+    async def get_orders(self, limit: int = 100, status: Optional[str] = None, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Get list of orders. ``ref`` filters on the order number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
 
         result = await self.request("GET", "orders", params=params)
         return result if isinstance(result, list) else []
@@ -1745,12 +1928,16 @@ class DolibarrClient:
     # PROJECT MANAGEMENT
     # ============================================================================
 
-    async def get_projects(self, limit: int = 100, page: int = 1, status: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Get list of projects (``page`` starts at 1)."""
+    async def get_projects(
+        self, limit: int = 100, page: int = 1, status: Optional[int] = None, ref: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Get list of projects (``page`` starts at 1). ``ref`` filters on the project number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
         if status is not None:
             params["status"] = status
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
         result = await self.request("GET", "projects", params=params)
         return result if isinstance(result, list) else []
 
@@ -1967,10 +2154,12 @@ class DolibarrClient:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return int(parsed.astimezone(timezone.utc).timestamp())
 
-    async def get_interventions(self, limit: int = 100, page: int = 1) -> List[Dict[str, Any]]:
-        """Compact list of intervention sheets (``GET /interventions``)."""
+    async def get_interventions(self, limit: int = 100, page: int = 1, ref: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Compact list of intervention sheets (``GET /interventions``). ``ref`` filters on the sheet number by prefix."""
         params: Dict[str, Any] = {"limit": limit}
         self._apply_page(params, page)
+        if ref:
+            params["sqlfilters"] = f"(t.ref:like:'{self._escape_like_value(ref)}%')"
         rows = await self._get_list("interventions", params)
         return [self._compact_intervention(r) for r in rows]
 
@@ -2106,12 +2295,16 @@ class DolibarrClient:
         ref: Optional[str] = None,
         id: Optional[int] = None,
         subdir: Optional[str] = None,
+        filename_contains: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """List files attached to an object (GET /documents).
 
         A 404 "does not return any document" means the object has no attached
         file: return an empty list instead of raising. Moduleparts the listing
         endpoint does not implement (tax, bank, ...) raise as usual.
+        ``filename_contains`` filters the listed files on their name/label
+        (case-insensitive substring; the listing endpoint has no server-side
+        filename filter, so this is applied locally).
         """
         params: Dict[str, Any] = {"modulepart": modulepart}
         if ref:
@@ -2126,7 +2319,13 @@ class DolibarrClient:
             if exc.status_code == 404 and "does not return any document" in exc.message:
                 return []
             raise
-        return result if isinstance(result, list) else []
+        rows: List[Dict[str, Any]] = result if isinstance(result, list) else []
+        if filename_contains:
+            needle = filename_contains.lower()
+            rows = [
+                row for row in rows if needle in str(row.get("name") or row.get("label") or row.get("fullname") or "").lower()
+            ]
+        return rows
 
     @staticmethod
     def _file_op_modulepart(modulepart: str) -> str:

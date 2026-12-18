@@ -38,8 +38,19 @@ from starlette.types import Receive, Scope, Send
 
 # Import our Dolibarr components
 from . import __version__
+from . import oauth as oauth_module
 from .config import Config
 from .dolibarr_client import DolibarrAPIError, DolibarrClient
+from .oauth import (
+    OAuthAuthMiddleware,
+    SmartAuthTokenValidator,
+    current_oauth_api_key,
+    current_oauth_cache_key,
+    fetch_userinfo_api_key,
+    invalidate_cached_api_key,
+    resolve_dolibarr_api_key,
+    subject_user_id,
+)
 
 # Configure logging to stderr so it doesn't interfere with MCP protocol
 logging.basicConfig(
@@ -166,6 +177,28 @@ def _summarize_supplier_invoice(invoice: dict[str, Any]) -> dict[str, Any]:
         "status": INVOICE_STATUS_LABELS.get(status, status) if status is not None else None,
         "paid": str(invoice.get("paye")) == "1",
         "remain_to_pay": invoice.get("remaintopay"),
+    }
+
+
+def _summarize_supplier_invoice_template(template: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a supplier recurring invoice template (raw objects are large)."""
+    return {
+        "id": _to_int(template.get("id", template.get("rowid"))),
+        "ref": template.get("ref"),
+        "title": template.get("title", template.get("titre")),
+        "ref_supplier": template.get("ref_supplier") or None,
+        "socid": _to_int(template.get("socid", template.get("fk_soc"))),
+    }
+
+
+def _summarize_supplier_invoice_template_line(line: dict[str, Any]) -> dict[str, Any]:
+    """Compact view of a supplier recurring invoice template line."""
+    return {
+        "id": _to_int(line.get("id", line.get("rowid"))),
+        "description": line.get("description", line.get("desc")),
+        "pu_ht": line.get("pu_ht"),
+        "qty": line.get("qty"),
+        "tva_tx": line.get("tva_tx"),
     }
 
 
@@ -497,6 +530,47 @@ def _all_tools():
             },
         ),
         Tool(
+            name="search_invoice_lines",
+            description=(
+                "Search invoice LINES (customer and/or supplier invoices) by description text, e.g. to find "
+                "purchases. match='contains' (default) is a case-insensitive substring match on the line "
+                "description, match='exact' requires the full description to equal the query. Dolibarr has no "
+                "global line search: the most recent invoices (up to max_invoices per type) are scanned and the "
+                "scan stops after 'limit' matches. Each result carries invoice_ref/invoice_id/socid to trace "
+                "the purchase back."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text to look for in the invoice line description"},
+                    "match": {
+                        "type": "string",
+                        "enum": ["contains", "exact"],
+                        "description": "'contains' = substring match (approximate), 'exact' = full description match",
+                        "default": "contains",
+                    },
+                    "invoice_type": {
+                        "type": "string",
+                        "enum": ["customer", "supplier", "any"],
+                        "description": "Which invoices to scan (default: any = both)",
+                        "default": "any",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of matching lines returned (default: 20)",
+                        "default": 20,
+                    },
+                    "max_invoices": {
+                        "type": "integer",
+                        "description": "Maximum number of invoices scanned per type (default: 100)",
+                        "default": 100,
+                    },
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
             name="resolve_product_ref",
             description=(
                 "Resolve an exact product reference (ref) to a single product. Use this only when the exact reference "
@@ -609,9 +683,10 @@ def _all_tools():
         Tool(
             name="get_customers",
             description=(
-                "Get an unfiltered paginated list of customers/third parties from Dolibarr. "
-                "Intended for debugging or browsing only. DO NOT use this tool to search by name or alias "
-                "(use the dedicated search_* tools such as search_customers instead)."
+                "Get a paginated list of customers/third parties from Dolibarr, optionally filtered "
+                "by thirdparty type via 'client'. Intended for debugging or browsing. DO NOT use this "
+                "tool to search by name or alias (use the dedicated search_* tools such as "
+                "search_customers instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -625,6 +700,11 @@ def _all_tools():
                         "type": "integer",
                         "description": "Page number, starting at 1 (default: 1)",
                         "default": 1,
+                    },
+                    "client": {
+                        "type": "integer",
+                        "enum": [0, 1, 2, 3],
+                        "description": "Filter on thirdparty type (llx_societe.client): 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect",
                     },
                 },
                 "additionalProperties": False,
@@ -700,6 +780,25 @@ def _all_tools():
                     "status": {
                         "type": "integer",
                         "description": "Status (1=Active, 0=Inactive)",
+                    },
+                    "idprof1": {
+                        "type": "string",
+                        "description": "Professional ID 1 (e.g. SIREN in France). Must be sent as idprof1, not 'siren': the API writes llx_societe.siren from the idprof1 property only",
+                    },
+                    "idprof2": {
+                        "type": "string",
+                        "description": "Professional ID 2 (e.g. SIRET in France). Must be sent as idprof2, not 'siret'",
+                    },
+                    "idprof3": {
+                        "type": "string",
+                        "description": "Professional ID 3 (e.g. APE/NAF code in France)",
+                    },
+                    "idprof4": {"type": "string", "description": "Professional ID 4"},
+                    "idprof5": {"type": "string", "description": "Professional ID 5"},
+                    "idprof6": {"type": "string", "description": "Professional ID 6"},
+                    "client": {
+                        "type": "integer",
+                        "description": "Thirdparty type: 0=Other, 1=Customer, 2=Prospect, 3=Customer+Prospect (llx_societe.client). Send as 'client', not 'type': 'type' maps to customer/supplier.",
                     },
                 },
                 "required": ["customer_id"],
@@ -1481,6 +1580,94 @@ def _all_tools():
                 "additionalProperties": False,
             },
         ),
+        # Supplier Recurring Invoice Templates
+        Tool(
+            name="get_supplier_invoice_templates",
+            description=(
+                "List supplier recurring invoice templates (llx_facture_fourn_rec), optionally of one "
+                "supplier, as compact rows. Stock Dolibarr exposes no REST endpoint for these objects: "
+                "on instances without it the call returns an explicit error pointing at the UI "
+                "(fourn/facture/card-rec.php), and it starts working automatically once a Dolibarr "
+                "release ships the endpoint."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "supplier_id": {
+                        "type": "integer",
+                        "description": "Only templates of this supplier (Dolibarr socid).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of templates per page (default: 100, max: 200).",
+                        "default": 100,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Zero-based page number (default: 0).",
+                        "default": 0,
+                        "minimum": 0,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="get_supplier_invoice_template",
+            description=(
+                "Get one supplier recurring invoice template with its lines (description, pu_ht, qty, "
+                "tva_tx). Generated drafts copy title, ref_supplier and the line prices/quantities from "
+                "the template. Same endpoint-availability caveat as get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice_template",
+            description=(
+                "Update a supplier recurring invoice template: title (label) and/or ref_supplier (the "
+                "supplier's own reference on generated drafts). Same endpoint-availability caveat as "
+                "get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                    "title": {"type": "string", "description": "New template title (label)"},
+                    "label": {"type": "string", "description": "Alias for title"},
+                    "ref_supplier": {"type": "string", "description": "New supplier reference"},
+                },
+                "required": ["template_id"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="update_supplier_invoice_template_line",
+            description=(
+                "Update a line of a supplier recurring invoice template: pu_ht (unit price net) and/or "
+                "qty. Only the given fields change; the others keep their current values. Same "
+                "endpoint-availability caveat as get_supplier_invoice_templates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "Supplier recurring invoice template ID"},
+                    "line_id": {"type": "integer", "description": "Template line ID to update"},
+                    "pu_ht": {"type": "number", "description": "New unit price (net)"},
+                    "qty": {"type": "number", "description": "New quantity"},
+                },
+                "required": ["template_id", "line_id"],
+                "additionalProperties": False,
+            },
+        ),
         # Bank Management (statement reconciliation)
         Tool(
             name="get_bank_accounts",
@@ -1691,9 +1878,10 @@ def _all_tools():
         Tool(
             name="get_orders",
             description=(
-                "Get a paginated list of orders from Dolibarr, optionally filtered by status. "
-                "Use this for overviews or reporting. Not suitable for searching specific orders by customer, project "
-                "or reference (there is no server-side search here)."
+                "Get a paginated list of orders from Dolibarr, optionally filtered by status or by "
+                "order number (ref prefix). "
+                "Use this for overviews or reporting. Not suitable for searching specific orders by customer "
+                "or project (there is no server-side search here)."
             ),
             inputSchema={
                 "type": "object",
@@ -1706,6 +1894,10 @@ def _all_tools():
                     "status": {
                         "type": "string",
                         "description": "Order status filter",
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the order number by prefix (e.g. 'CO26' matches 'CO2601-0007')",
                     },
                 },
                 "additionalProperties": False,
@@ -2090,9 +2282,10 @@ def _all_tools():
         Tool(
             name="get_projects",
             description=(
-                "Get a paginated list of projects from Dolibarr, optionally filtered by status. "
+                "Get a paginated list of projects from Dolibarr, optionally filtered by status or by "
+                "project number (ref prefix). "
                 "Use this for overviews or when you need to iterate through project pages. "
-                "Do not use this to search for a project by name or reference (use search_projects instead)."
+                "Do not use this to search for a project by name (use search_projects instead)."
             ),
             inputSchema={
                 "type": "object",
@@ -2111,6 +2304,10 @@ def _all_tools():
                         "type": "integer",
                         "description": "Project status filter (e.g. 0=draft, 1=open, 2=closed)",
                         "default": 1,
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the project number by prefix (e.g. 'PJ26' matches 'PJ2601-0001')",
                     },
                 },
                 "additionalProperties": False,
@@ -2347,6 +2544,10 @@ def _all_tools():
                 "properties": {
                     "limit": {"type": "integer", "description": "Max rows (default 100)", "default": 100},
                     "page": {"type": "integer", "description": "Page, starts at 1 (default 1)", "default": 1},
+                    "ref": {
+                        "type": "string",
+                        "description": "Filter on the sheet number by prefix (e.g. 'FI26' matches 'FI2601-0042')",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -2492,6 +2693,10 @@ def _all_tools():
                         "type": "string",
                         "description": "Subdirectory identifying the files when no ref applies: "
                         "'{account_id}/statement/{num}' for 'bank' (statement number YYYYMM).",
+                    },
+                    "filename_contains": {
+                        "type": "string",
+                        "description": "Only files whose name/label contains this text (case-insensitive)",
                     },
                 },
                 "required": ["modulepart"],
@@ -2830,6 +3035,13 @@ async def handle_call_tool(name: str, arguments: dict):
         # Initialize the config and client
         config = Config()
 
+        # In OAuth mode the request carries the authenticated user's own
+        # DOLIBARR_API_KEY (resolved by OAuthAuthMiddleware); use it so API
+        # calls run with that user's rights instead of the bootstrap key.
+        oauth_api_key = current_oauth_api_key.get()
+        if oauth_api_key:
+            config.dolibarr_api_key = oauth_api_key
+
         if not is_tool_allowed(name, config):
             denied = {
                 "error": "Forbidden",
@@ -2864,6 +3076,15 @@ async def handle_call_tool(name: str, arguments: dict):
                 limit = arguments.get("limit", 20)
                 sqlfilters = f"((t.nom:like:'%{query}%') OR (t.name_alias:like:'%{query}%'))"
                 result = await client.search_customers(sqlfilters=sqlfilters, limit=limit)
+
+            elif name == "search_invoice_lines":
+                result = await client.search_invoice_lines(
+                    query=arguments["query"],
+                    invoice_type=arguments.get("invoice_type", "any"),
+                    match=arguments.get("match", "contains"),
+                    limit=arguments.get("limit", 20),
+                    max_invoices=arguments.get("max_invoices", 100),
+                )
 
             elif name == "search_thirdparties":
                 query = _escape_sqlfilter(arguments["query"])
@@ -2925,7 +3146,12 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Customer Management
             elif name == "get_customers":
-                result = await client.get_customers(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+                client_type = arguments.get("client")
+                if client_type is not None and client_type not in (0, 1, 2, 3):
+                    raise ValueError(f"Invalid client: {client_type!r} (expected 0, 1, 2 or 3)")
+                result = await client.get_customers(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), client=client_type
+                )
 
             elif name == "get_customer_by_id":
                 result = await client.get_customer_by_id(arguments["customer_id"])
@@ -3101,6 +3327,29 @@ async def handle_call_tool(name: str, arguments: dict):
                 invoice_id = arguments.pop("invoice_id")
                 result = await client.pay_supplier_invoice(invoice_id, **arguments)
 
+            # Supplier Recurring Invoice Templates
+            elif name == "get_supplier_invoice_templates":
+                templates = await client.get_supplier_invoice_templates(
+                    limit=max(1, min(int(arguments.get("limit", 100)), 200)),
+                    supplier_id=arguments.get("supplier_id"),
+                    page=max(0, int(arguments.get("page", 0))),
+                )
+                result = [_summarize_supplier_invoice_template(t) for t in templates]
+
+            elif name == "get_supplier_invoice_template":
+                template = await client.get_supplier_invoice_template(arguments["template_id"])
+                result = _summarize_supplier_invoice_template(template)
+                result["lines"] = [_summarize_supplier_invoice_template_line(line) for line in template.get("lines", [])]
+
+            elif name == "update_supplier_invoice_template":
+                template_id = arguments.pop("template_id")
+                result = await client.update_supplier_invoice_template(template_id, **arguments)
+
+            elif name == "update_supplier_invoice_template_line":
+                template_id = arguments.pop("template_id")
+                line_id = arguments.pop("line_id")
+                result = await client.update_supplier_invoice_template_line(template_id, line_id, **arguments)
+
             # Bank Management
             elif name == "get_bank_accounts":
                 accounts = await client.get_bank_accounts(limit=max(1, min(int(arguments.get("limit", 100)), 200)))
@@ -3152,7 +3401,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Order Management
             elif name == "get_orders":
-                result = await client.get_orders(limit=arguments.get("limit", 100), status=arguments.get("status"))
+                result = await client.get_orders(
+                    limit=arguments.get("limit", 100), status=arguments.get("status"), ref=arguments.get("ref")
+                )
 
             elif name == "get_order_by_id":
                 result = await client.get_order_by_id(arguments["order_id"])
@@ -3240,7 +3491,10 @@ async def handle_call_tool(name: str, arguments: dict):
             # Project Management
             elif name == "get_projects":
                 result = await client.get_projects(
-                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), status=arguments.get("status")
+                    limit=arguments.get("limit", 100),
+                    page=arguments.get("page", 1),
+                    status=arguments.get("status"),
+                    ref=arguments.get("ref"),
                 )
 
             elif name == "get_project_by_id":
@@ -3303,7 +3557,9 @@ async def handle_call_tool(name: str, arguments: dict):
 
             # Interventions (fichinter)
             elif name == "get_interventions":
-                result = await client.get_interventions(limit=arguments.get("limit", 100), page=arguments.get("page", 1))
+                result = await client.get_interventions(
+                    limit=arguments.get("limit", 100), page=arguments.get("page", 1), ref=arguments.get("ref")
+                )
 
             elif name == "get_intervention":
                 result = await client.get_intervention(arguments["intervention_id"])
@@ -3358,6 +3614,8 @@ async def handle_call_tool(name: str, arguments: dict):
                     # The stored path embeds the numeric id: resolve whichever of ref/id is missing.
                     ref, obj_id = await _resolve_supplier_invoice_ref_id(client, ref, obj_id)
                 extra = {"subdir": arguments["subdir"]} if arguments.get("subdir") else {}
+                if arguments.get("filename_contains"):
+                    extra["filename_contains"] = arguments["filename_contains"]
                 try:
                     docs = await client.get_documents(modulepart, ref=ref, id=obj_id, **extra)
                 except DolibarrAPIError as exc:
@@ -3455,6 +3713,10 @@ async def handle_call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     except DolibarrAPIError as e:
+        # Renew on API failure: a 401/403 means the cached per-user key was
+        # revoked/rotated - drop it so the next request re-resolves it.
+        if e.status_code in (401, 403) and current_oauth_api_key.get():
+            invalidate_cached_api_key(oauth_module.active_api_key_cache, current_oauth_cache_key.get())
         error_payload = e.response_data or {
             "error": "Dolibarr API Error",
             "status": e.status_code or 500,
@@ -3580,14 +3842,77 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
         async def __call__(self, scope: Scope, receive: Receive, send: Send):
             await self.handler(scope, receive, send)
 
+    token_validator: SmartAuthTokenValidator | None = None
+    api_key_resolver = None
+    if config.oauth_enabled:
+        if not config.oauth_audience:
+            raise RuntimeError(
+                "OAUTH_AUDIENCE is required in OAuth mode (MCP_AUTH_MODE=oauth): without it, "
+                "tokens issued for another OAuth client would be accepted."
+            )
+        token_validator = SmartAuthTokenValidator(
+            issuer=config.effective_oauth_issuer,
+            jwks_uri=config.effective_oauth_jwks_uri,
+            audience=config.oauth_audience,
+            required_scopes=config.oauth_required_scope_list,
+            leeway_seconds=config.oauth_leeway_seconds,
+            jwks_cache_seconds=config.oauth_jwks_cache_seconds,
+        )
+        # After OAuth validation, resolve the authenticated user's own
+        # DOLIBARR_API_KEY so API calls run with that user's rights.
+        api_key_cache = oauth_module.active_api_key_cache
+
+        userinfo_url = f"{config.effective_oauth_issuer}/oauth/userinfo"
+
+        async def resolve_user_api_key(claims, token):
+            # Prefer the user's own key exposed by SmartAuth userinfo (scope
+            # "dolibarr_api"): no bootstrap key needed. Fall back to resolving
+            # llx_user.api_key through the Dolibarr API with the bootstrap key.
+            sub = str(claims.get("sub", ""))
+            key = await fetch_userinfo_api_key(
+                userinfo_url, token, sub, api_key_cache, cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds
+            )
+            if key:
+                return key
+            user_id = subject_user_id(claims)
+            if user_id is None:
+                return None
+            return await resolve_dolibarr_api_key(
+                config.dolibarr_url,
+                config.dolibarr_api_key,
+                user_id,
+                api_key_cache,
+                cache_ttl_seconds=config.oauth_api_key_cache_ttl_seconds,
+                cache_key=sub,
+            )
+
+        api_key_resolver = resolve_user_api_key
+
     @asynccontextmanager
     async def lifespan(app):
         async with session_manager.run():
-            yield
+            try:
+                yield
+            finally:
+                if token_validator is not None:
+                    await token_validator.close()
 
     async def asgi_handler(scope, receive, send):
         """Adapter to call the StreamableHTTPSessionManager with ASGI signature."""
         await session_manager.handle_request(scope, receive, send)
+
+    async def protected_resource_metadata(scope, receive, send):
+        """RFC 9728 Protected Resource Metadata, served without authentication."""
+        from starlette.responses import JSONResponse
+
+        await JSONResponse(
+            {
+                "resource": config.effective_public_url,
+                "authorization_servers": [config.effective_oauth_issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": config.oauth_required_scope_list or ["openid"],
+            }
+        )(scope, receive, send)
 
     asgi_endpoint = ASGIEndpoint(asgi_handler)
 
@@ -3605,15 +3930,34 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
                 allow_credentials=False,
             )
         )
-    if config.mcp_http_token:
+    if token_validator is not None:
+        # OAuth2 (SmartAuth) is the default authentication for the HTTP listener.
+        # Added after CORS so preflight requests are answered before auth.
+        middleware.append(
+            Middleware(
+                OAuthAuthMiddleware,
+                validator=token_validator,
+                api_key_resolver=api_key_resolver,
+                allow_server_key_fallback=config.oauth_allow_server_key_fallback,
+            )
+        )
+    elif config.mcp_http_token:
+        # Legacy static bearer token (MCP_AUTH_MODE=token).
         # Added after CORS so preflight requests are answered before auth.
         middleware.append(Middleware(BearerAuthMiddleware, token=config.mcp_http_token))
 
-    return Starlette(
-        routes=[
+    routes = []
+    if token_validator is not None:
+        routes.append(Route("/.well-known/oauth-protected-resource", ASGIEndpoint(protected_resource_metadata), methods=["GET"]))
+    routes.extend(
+        [
             Route("/", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
             Route("/{path:path}", asgi_endpoint, methods=["GET", "POST", "DELETE"]),
-        ],
+        ]
+    )
+
+    return Starlette(
+        routes=routes,
         middleware=middleware,
         lifespan=lifespan,
     )
@@ -3621,13 +3965,16 @@ def _build_http_app(session_manager: StreamableHTTPSessionManager, config: Confi
 
 async def _run_http_server(config: Config) -> None:
     """Run the MCP server over HTTP (StreamableHTTP)."""
-    if not config.mcp_http_token and not config.http_host_is_loopback:
+    if not config.http_auth_active and not config.http_host_is_loopback:
         raise RuntimeError(
             f"Refusing to listen on {config.mcp_http_host} without authentication: "
-            "set MCP_HTTP_TOKEN (or bind MCP_HTTP_HOST to 127.0.0.1)."
+            "configure OAuth2 (SmartAuth, default) or set MCP_HTTP_TOKEN with "
+            "MCP_AUTH_MODE=token (or bind MCP_HTTP_HOST to 127.0.0.1)."
         )
-    if not config.mcp_http_token:
-        print("⚠️  MCP_HTTP_TOKEN not set - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    if not config.http_auth_active:
+        print("⚠️  No authentication configured - HTTP listener is unauthenticated (loopback only)", file=sys.stderr)
+    elif config.oauth_enabled:
+        print(f"🔐 OAuth2 authentication via SmartAuth issuer {config.effective_oauth_issuer}", file=sys.stderr)
 
     session_manager = StreamableHTTPSessionManager(server, json_response=False, stateless=False)
     app = _build_http_app(session_manager, config)

@@ -8,9 +8,22 @@ from starlette.testclient import TestClient
 from dolibarr_mcp import dolibarr_mcp_server as srv
 from dolibarr_mcp.config import Config
 
+TEST_HTTP_TOKEN = "s3cret"  # nosec B105 B106 -- test fixture, not a real credential
+
 
 def _cfg(**kw):
-    base = {"dolibarr_url": "https://erp.example.com", "dolibarr_api_key": "k"}
+    base = {"dolibarr_url": "https://erp.example.com", "dolibarr_api_key": "k", "mcp_http_token": TEST_HTTP_TOKEN}
+    base.update(kw)
+    return Config(**base)
+
+
+def _oauth_cfg(**kw):
+    base = {
+        "dolibarr_url": "https://erp.example.com",
+        "dolibarr_api_key": "k",
+        "mcp_auth_mode": "oauth",
+        "mcp_http_token": "",
+    }  # nosec B105 B106
     base.update(kw)
     return Config(**base)
 
@@ -48,6 +61,7 @@ def test_read_only_hides_all_write_tools():
 async def test_call_tool_rejects_disabled_tool(monkeypatch):
     monkeypatch.setenv("DOLIBARR_URL", "https://erp.example.com")
     monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    monkeypatch.setenv("MCP_HTTP_TOKEN", TEST_HTTP_TOKEN)
     monkeypatch.setenv("MCP_READ_ONLY", "true")
     result = await srv.handle_call_tool("delete_customer", {"customer_id": 1})
     assert result.isError is True
@@ -80,7 +94,8 @@ class _DummySessionManager:
 
 
 def test_http_requires_bearer_token():
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_http_token="s3cret"))  # nosec B106
+    # Legacy static-token mode (OAuth via SmartAuth is the default mode).
+    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token=TEST_HTTP_TOKEN))
     with TestClient(app) as client:
         assert client.post("/mcp").status_code == 401
         assert client.post("/mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
@@ -89,14 +104,16 @@ def test_http_requires_bearer_token():
 
 
 def test_cors_disabled_by_default():
-    app = srv._build_http_app(_DummySessionManager(), _cfg(mcp_http_token="t"))  # nosec B106
+    app = srv._build_http_app(
+        _DummySessionManager(), _cfg(mcp_auth_mode="token", mcp_http_token=TEST_HTTP_TOKEN)
+    )  # nosec B105 B106
     with TestClient(app) as client:
         r = client.post("/mcp", headers={"Authorization": "Bearer t", "Origin": "https://evil.example"})
         assert "access-control-allow-origin" not in r.headers
 
 
 def test_cors_allowlist():
-    cfg = _cfg(mcp_http_token="t", mcp_cors_origins="https://webui.local")  # nosec B106
+    cfg = _cfg(mcp_auth_mode="token", mcp_http_token=TEST_HTTP_TOKEN, mcp_cors_origins="https://webui.local")  # nosec B105 B106
     app = srv._build_http_app(_DummySessionManager(), cfg)
     with TestClient(app) as client:
         pre = client.options(
@@ -115,5 +132,17 @@ def test_cors_allowlist():
 
 @pytest.mark.asyncio
 async def test_refuses_public_bind_without_token():
+    # Token mode without a token is a configuration error (fail fast).
+    with pytest.raises(ValueError, match="MCP_HTTP_TOKEN"):
+        _cfg(mcp_auth_mode="token", mcp_http_host="0.0.0.0", mcp_http_token="")  # nosec B105 B106
+    # Same when no OAuth issuer can be derived either (placeholder URL): no silent
+    # fallback to a static token.
     with pytest.raises(RuntimeError):
-        await srv._run_http_server(_cfg(mcp_http_host="0.0.0.0", mcp_http_token=""))  # nosec B106
+        await srv._run_http_server(
+            _cfg(
+                dolibarr_url="https://your-dolibarr-instance.com/api/index.php",
+                mcp_auth_mode="oauth",
+                mcp_http_host="0.0.0.0",
+                mcp_http_token="",  # nosec B105 B106
+            )
+        )
